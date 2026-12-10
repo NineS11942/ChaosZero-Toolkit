@@ -19,12 +19,19 @@
           </svg>
           <div class="brand-titles">
             <span class="brand-wordmark">ChaosZero Toolkit</span>
-            <span class="brand-meta">卡俄斯：零号梦魇 · v3.2.1</span>
+            <span class="brand-meta">卡俄斯：零号梦魇 · v3.2.2</span>
           </div>
         </div>
       </div>
 
       <nav class="topbar-actions" aria-label="工具栏操作">
+        <button type="button" class="btn-admin-warn" id="btnAdminWarn" data-lockable hidden>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2L2.5 4.4v3.4c0 3.3 2.3 5.7 5.5 6.4 3.2-.7 5.5-3.1 5.5-6.4V4.4L8 2Z"/>
+            <path d="M8 5.6v3M8 11h.01"/>
+          </svg>
+          <span>未以管理员运行</span>
+        </button>
         <button type="button" class="btn-update" id="btnUpdateNotice" hidden>
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 12.5V3.5M4.8 6.7L8 3.5l3.2 3.2"/>
@@ -36,7 +43,7 @@
             <circle cx="6" cy="8" r="3"/>
             <path d="M9 8h5.5M12.5 8v2.2"/>
           </svg>
-          <span>STOVE 登录</span>
+          <span id="btnReloginLabel">STOVE 登录</span>
         </button>
         <button type="button" class="btn-outline" id="btnRefresh" data-lockable>
           <svg class="icon-refresh" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -83,6 +90,14 @@
           </div>
 
           <div class="deck-actions" id="deckActions">
+            <button type="button" class="btn-primary" id="btnDeckLogin" data-lockable hidden>
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="5.8" cy="8" r="2.8"/>
+                <path d="M8.6 8H14M12 8v2.2"/>
+              </svg>
+              <span>登录 STOVE 账号</span>
+            </button>
+
             <button type="button" class="btn-primary" id="btnInstall" data-lockable>
               <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 2.5v7.5M5 7.2L8 10.2l3-3"/>
@@ -91,11 +106,11 @@
               <span id="btnInstallLabel">一键安装补丁</span>
             </button>
 
-            <button type="button" class="btn-secondary" id="btnLaunch" data-lockable>
+            <button type="button" class="btn-secondary" id="btnLaunch" data-lockable disabled>
               <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
                 <path d="M4.5 3.2L12.8 8 4.5 12.8V3.2Z"/>
               </svg>
-              <span id="btnLaunchLabel">免 STOVE 启动游戏</span>
+              <span id="btnLaunchLabel">需先登录 STOVE</span>
             </button>
           </div>
         </div>
@@ -145,10 +160,10 @@
             <span class="telemetry-value" id="stZhtVal">等待检测</span>
             <span class="telemetry-sub" id="stZhtSub">SSRA 资源校验</span>
           </div>
-          <div class="telemetry-cell">
+          <div class="telemetry-cell telemetry-cell-action" id="cellAuth" role="button" tabindex="0" title="点击登录或切换 STOVE 账号">
             <span class="telemetry-label">STOVE 凭证</span>
             <span class="telemetry-value" id="stAuthVal">等待检测</span>
-            <span class="telemetry-sub" id="stAuthSub">免启动器直连</span>
+            <span class="telemetry-sub" id="stAuthSub">登录后方可启动游戏</span>
           </div>
         </div>
       </section>
@@ -335,7 +350,7 @@
 
       <div class="login-pane" id="paneLoginGoogle" hidden>
         <p class="login-google-desc">
-          将打开系统默认浏览器完成 Google 账号授权，授权完成后自动获取并缓存 STOVE 登录凭证。
+          将打开系统默认浏览器完成 Google 账号授权，授权完成后返回本启动器即可自动保存 STOVE 登录凭证（若浏览器回调页提示错误或关闭，凭证仍会在后台正常完成保存）。
         </p>
         <p class="login-feedback" id="loginGoogleFeedback" hidden></p>
         <div class="modal-actions">

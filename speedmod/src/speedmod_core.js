@@ -41,6 +41,33 @@
     var SCTAG_POPUP_OVERLAY = 101;        // scTAG.POPUP_OVERLAY_SCHEDULER_TAG         (scheduler.js:17)
     var SCTAG_LIVEEVENT_BG_FROZEN = 106;  // scTAG.LIVEEVENT_BG_FROZEN_SCHEDULER_TAG   (scheduler.js:31)
     var SCALED_SC_TAGS = [102, 103, 104, 105]; // STORY, PIECE, TUTORIAL, LIVEEVENT_BG
+    var CARD_UI_STATE_USE = 2;            // CardUIState.USE                           (card_ui_layout.js:23)
+    var CARD_SELECT_UI_R_SPARK_AGAIN = 2; // GameCardSelectUIType.R_SPARK_AGAIN        (ui_defines.js:46)
+    // Verified PRESET_COMMAND_TYPE strings for the 10 async ShaderComponent post-process tokens
+    // whose playTokenDuringState branch is a no-op `break;` (aninode_component_united.js:652-731, 955-965)
+    var MODE1_FAST_END_SHADER_CMDS = {
+        rgb_shift: true,
+        speed_blur: true,
+        wave: true,
+        radial_rgb_blur: true,
+        screen_gray_scale: true,
+        screen_blur: true,
+        screen_noise: true,
+        fatal_glitch: true,
+        fatal_text: true,
+        win_noise: true,
+    };
+    var SHADER_CMD_TO_POOL_KEY = {
+        rgb_shift: 'RGB_SHIFT',
+        speed_blur: 'SPEED_BLUR',
+        wave: 'WAVE',
+        radial_rgb_blur: 'RADIAL_RGB_BLUR',
+        screen_gray_scale: 'SCREEN_GRAY_SCALE',
+        screen_blur: 'SCREEN_BLUR',
+        screen_noise: 'SCREEN_NOISE',
+        fatal_glitch: 'FATAL_GLITCH',
+        win_noise: 'WIN_NOISE',
+    };
 
     var state = {
         speed: 1.0,
@@ -48,18 +75,24 @@
         mode2: false,      // Mode 2: Normal Animations + Smooth Card/Skill Wait Skip
         t2s: true,         // Auto Traditional-to-Simplified Chinese localization (OpenCC t2s)
         autoGuard: true,   // Auto 1x protection during Spark / Card Select / Pause popups
+        cdnBypass: true,   // Auto-bypass recoverable CDN 403/timeout using local SSRA manifest
+        skipCdnCheck: false, // Optional: skip CDN patch requests completely when local manifest exists
         uiVisible: true,
         posX: -1,
         posY: -1,
         lastPresetStamp: 0,
         panelOpen: false,
         guardActive: false,
+        cdnBypassActive: false,
+        cdnBypassReason: '',
         sparkSelectDepth: 0,
+        multiplayLobbyDepth: 0,
         cardWaitSkipDepth: 0,
         mode1SkillSkipDepth: 0,
         enemyEnterSkipDepth: 0,
-        enemyEnterFreezeSuppressDepth: 0,
+        enemyEnterSuppressSchedIds: {},
         curtainCutinScaleDepth: 0,
+        _wasMultiplayForced: false,
         mainLoaded: false,
         hooks: {
             cocosActions: false,
@@ -86,6 +119,11 @@
             shaderComponent: false,
             battleDiag: false,
             previewGuard: false,
+            gameCardSelectUI: false,
+            gameCardSelectUIRSpark: false,
+            rSparkManager: false,
+            multiplayLobby: false,
+            cdnPatch: false,
         },
         hookErrors: [],
         refs: {
@@ -94,6 +132,7 @@
             SchedulerManager: null,
             BattleStageInst: null,
             EntityManager: null,
+            GameObjectProvider: null,
             GameResDB: null,
             TextDict: null,
             ToolTip: null,
@@ -207,6 +246,8 @@
         if (typeof parsed.mode2 === 'boolean') state.mode2 = parsed.mode2;
         if (typeof parsed.t2s === 'boolean') state.t2s = parsed.t2s;
         if (typeof parsed.autoGuard === 'boolean') state.autoGuard = parsed.autoGuard;
+        if (typeof parsed.cdnBypass === 'boolean') state.cdnBypass = parsed.cdnBypass;
+        if (typeof parsed.skipCdnCheck === 'boolean') state.skipCdnCheck = parsed.skipCdnCheck;
         if (typeof parsed.uiVisible === 'boolean') state.uiVisible = parsed.uiVisible;
     }
 
@@ -270,6 +311,8 @@
                 mode2: state.mode2,
                 t2s: state.t2s,
                 autoGuard: state.autoGuard,
+                cdnBypass: state.cdnBypass,
+                skipCdnCheck: state.skipCdnCheck,
                 uiVisible: state.uiVisible,
                 posX: Math.round(state.posX),
                 posY: Math.round(state.posY),
@@ -282,11 +325,406 @@
     }
 
     // -------------------------------------------------------------------------
+    // Pre-Boot CDN 403 / Timeout Auto-Bypass & Optional Skip (Option A)
+    // -------------------------------------------------------------------------
+    var cdnPatchCtx = {
+        installed: false,
+        origGetenv: null,
+        origSetenv: null,
+        origStartPatch: null,
+        origStartPatchDolphin: null,
+        origStopPatch: null,
+        origRestartContent: null,
+        normalPatchStarted: false,
+        bypassTriggered: false,
+        verifySessionActive: false,
+        downloadCommitted: false,
+        prefetchStarted: false,
+    };
+
+    var PATCH_DOWNLOAD_COMMITTED_STATUS_RE = /^(?:ask_download|downloading|migrating|verifying_files)/i;
+    var PATCH_DOWNLOAD_ACTIVE_STATUS_RE = /^(?:ask_download|downloading|migrating)/i;
+
+    function installGlobalWrapper(name, wrappedFn) {
+        try {
+            G[name] = wrappedFn;
+            if (G[name] === wrappedFn) return true;
+        } catch (_) {}
+        try {
+            Object.defineProperty(G, name, {
+                value: wrappedFn,
+                writable: true,
+                configurable: true,
+                enumerable: true,
+            });
+            return G[name] === wrappedFn;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function isSsraVerifyRequested() {
+        try {
+            var fn = cdnPatchCtx.origGetenv || G._getenv;
+            if (typeof fn === 'function') {
+                return String(fn.call(G, 'archive.ssra.verify.request', '')) === '1';
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function isPrePatchBlockedByMaintenanceOrVerify() {
+        if (cdnPatchCtx.verifySessionActive) return true;
+        if (isSsraVerifyRequested()) return true;
+        if (G.pre && G.pre.is_maintenance) return true;
+        return false;
+    }
+
+    function isPatchDownloadCommitted() {
+        if (cdnPatchCtx.downloadCommitted) return true;
+        try {
+            var fn = cdnPatchCtx.origGetenv || G._getenv;
+            if (typeof fn === 'function') {
+                if (String(fn.call(G, 'patch.download.approved', '') || '') === 'true') {
+                    cdnPatchCtx.downloadCommitted = true;
+                    return true;
+                }
+                if (Number(fn.call(G, 'patch.download_total', '0')) > 0) {
+                    cdnPatchCtx.downloadCommitted = true;
+                    return true;
+                }
+                var rawStatus = String(fn.call(G, 'patch.status', '') || '');
+                if (rawStatus === 'verifying_files') {
+                    cdnPatchCtx.verifySessionActive = true;
+                    cdnPatchCtx.downloadCommitted = true;
+                    return true;
+                }
+                if (PATCH_DOWNLOAD_COMMITTED_STATUS_RE.test(rawStatus)) {
+                    cdnPatchCtx.downloadCommitted = true;
+                    return true;
+                }
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function hasLocalSsraManifest() {
+        try {
+            if (typeof cc === 'undefined' || !cc || !cc.FileUtils || typeof cc.FileUtils.getInstance !== 'function') {
+                return false;
+            }
+            var fu = cc.FileUtils.getInstance();
+            if (!fu || typeof fu.isFileExist !== 'function') return false;
+
+            var envManifest = '';
+            try {
+                var fn = cdnPatchCtx.origGetenv || G._getenv;
+                if (typeof fn === 'function') {
+                    envManifest = String(fn.call(G, 'archive.ssra.manifest', '') || '').trim();
+                }
+            } catch (_) {}
+
+            var wp = '';
+            try {
+                if (typeof fu.getWritablePath === 'function') {
+                    wp = String(fu.getWritablePath() || '').replace(/[\\/]+$/, '');
+                }
+            } catch (_) {}
+
+            var candidates = [];
+            if (envManifest) {
+                candidates.push(envManifest);
+                if (wp && !/^(?:[a-zA-Z]:[\\/]|\/)/.test(envManifest)) {
+                    candidates.push(wp + '/' + envManifest.replace(/^[\\/]+/, ''));
+                }
+            }
+            if (wp) {
+                candidates.push(wp + '/gameres/manifest.ssra');
+            }
+            candidates.push('gameres/manifest.ssra');
+
+            for (var i = 0; i < candidates.length; i++) {
+                var p = candidates[i];
+                if (p && fu.isFileExist(p)) {
+                    return true;
+                }
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function isRecoverableCdnPatchError(errVal) {
+        if (!errVal) return false;
+        var s = String(errVal);
+        if (!s.trim()) return false;
+        // Never bypass local disk full / local storage I/O / verify corruption errors
+        if (/E20114|E20115|E21301|E21400|not enough storage|can't write storage|cannot (?:open|write|read|commit) download file/i.test(s)) {
+            return false;
+        }
+        return /E224\d\d|HTTP\s*(?:403|404|408|429|5\d\d)|remote access denied|remote file not found|remote server error|unexpected HTTP response|download timed out|timed?\s*out|connection failed|TLS connection failed|name resolution failed|download transport failed|can'?t get data file|cannot get data file/i.test(s);
+    }
+
+    function canTriggerCdnBypassNow() {
+        if (!state.cdnBypass && !state.skipCdnCheck) return false;
+        if (!cdnPatchCtx.normalPatchStarted) return false;
+        if (G.pre && G.pre.pause_director_after_draw) return false;
+        if (isPrePatchBlockedByMaintenanceOrVerify()) return false;
+        if (isPatchDownloadCommitted()) return false;
+        return hasLocalSsraManifest();
+    }
+
+    function activateCdnBypass(reason) {
+        if (cdnPatchCtx.bypassTriggered) return true;
+        cdnPatchCtx.bypassTriggered = true;
+        state.cdnBypassActive = true;
+        state.cdnBypassReason = String(reason || '');
+        try {
+            if (typeof cdnPatchCtx.origStopPatch === 'function') {
+                cdnPatchCtx.origStopPatch.call(G);
+            }
+        } catch (_) {}
+        try {
+            if (typeof cdnPatchCtx.origGetenv === 'function' && typeof cdnPatchCtx.origSetenv === 'function') {
+                var curManifest = String(cdnPatchCtx.origGetenv.call(G, 'archive.ssra.manifest', '') || '').trim();
+                if (!curManifest) {
+                    // Mobile/pre-init fallback if native engine hasn't populated archive.ssra.manifest yet
+                    cdnPatchCtx.origSetenv.call(G, 'archive.ssra.manifest', 'gameres/manifest.ssra');
+                }
+                cdnPatchCtx.origSetenv.call(G, 'patch.error', '');
+                cdnPatchCtx.origSetenv.call(G, 'patch.status', 'complete');
+            }
+        } catch (_) {}
+        try {
+            console.warn('[SpeedMod][CDN] Bypassed CDN patch using local SSRA manifest:', state.cdnBypassReason);
+        } catch (_) {}
+        try { refreshUI(); } catch (_) {}
+        return true;
+    }
+
+    function resetCdnPatchCycle() {
+        cdnPatchCtx.normalPatchStarted = false;
+        cdnPatchCtx.bypassTriggered = false;
+        cdnPatchCtx.verifySessionActive = false;
+        cdnPatchCtx.downloadCommitted = false;
+        cdnPatchCtx.prefetchStarted = false;
+        state.cdnBypassActive = false;
+        state.cdnBypassReason = '';
+    }
+
+    function toggleCdnBypass() {
+        state.cdnBypass = !state.cdnBypass;
+        saveConfig();
+        if (state.cdnBypass &&
+            cdnPatchCtx.installed &&
+            !cdnPatchCtx.bypassTriggered &&
+            canTriggerCdnBypassNow()) {
+            try {
+                var fn = cdnPatchCtx.origGetenv || G._getenv;
+                var curErr = (typeof fn === 'function') ? String(fn.call(G, 'patch.error', '') || '') : '';
+                if (curErr && isRecoverableCdnPatchError(curErr)) {
+                    activateCdnBypass('cdnBypass_manual:' + curErr);
+                    return;
+                }
+            } catch (_) {}
+        }
+        refreshUI();
+    }
+
+    function toggleSkipCdnCheck() {
+        state.skipCdnCheck = !state.skipCdnCheck;
+        saveConfig();
+        if (state.skipCdnCheck &&
+            cdnPatchCtx.installed &&
+            cdnPatchCtx.normalPatchStarted &&
+            !cdnPatchCtx.bypassTriggered &&
+            (!G.pre || (!G.pre.pause_director_after_draw && !G.pre.is_load_application_resources && !G.pre.is_maintenance)) &&
+            !isPrePatchBlockedByMaintenanceOrVerify() &&
+            !isPatchDownloadCommitted() &&
+            hasLocalSsraManifest()) {
+            activateCdnBypass('skipCdnCheck_manual');
+            return;
+        }
+        refreshUI();
+    }
+
+    function installCdnPatchHooks() {
+        if (cdnPatchCtx.installed) return;
+        if (typeof G._getenv !== 'function') {
+            recordHookMissing('prePatch', '_getenv');
+            return;
+        }
+        if (typeof G._setenv !== 'function') {
+            recordHookMissing('prePatch', '_setenv');
+            return;
+        }
+        if (typeof G._start_patch !== 'function') {
+            recordHookMissing('prePatch', '_start_patch');
+            return;
+        }
+        if (G._start_patch.__smCdnHooked && G._getenv.__smCdnHooked) {
+            cdnPatchCtx.installed = true;
+            state.hooks.cdnPatch = true;
+            return;
+        }
+
+        cdnPatchCtx.origGetenv = G._getenv;
+        cdnPatchCtx.origSetenv = G._setenv;
+        cdnPatchCtx.origStartPatch = G._start_patch;
+        cdnPatchCtx.origStartPatchDolphin = (typeof G._start_patch_dolphin === 'function') ? G._start_patch_dolphin : null;
+        cdnPatchCtx.origStopPatch = (typeof G._stop_patch === 'function') ? G._stop_patch : null;
+        cdnPatchCtx.origRestartContent = (typeof G._restart_content === 'function') ? G._restart_content : null;
+
+        function makeStartPatchWrapper(origFn) {
+            var wrapped = function () {
+                var shouldVal = '';
+                try {
+                    shouldVal = String(cdnPatchCtx.origGetenv.call(G, 'patch.should', '') || '');
+                } catch (_) {}
+
+                var hasLocal = hasLocalSsraManifest();
+
+                if (shouldVal === 'prefetch') {
+                    var prefetchBlocked = isPrePatchBlockedByMaintenanceOrVerify();
+                    if (state.skipCdnCheck && !prefetchBlocked && hasLocal) {
+                        try {
+                            console.log('[SpeedMod][CDN] Skipped CDN prefetch (skipCdnCheck=ON, local manifest present)');
+                        } catch (_) {}
+                        return;
+                    }
+                    cdnPatchCtx.prefetchStarted = true;
+                    return origFn.apply(this, arguments);
+                }
+
+                // Normal patch phase triggered by TitleScenePre.startPatch() or _start_patch_dolphin
+                // Latch verifySessionActive BEFORE native C++ clears archive.ssra.verify.request
+                cdnPatchCtx.verifySessionActive = isSsraVerifyRequested();
+                cdnPatchCtx.downloadCommitted = false;
+                cdnPatchCtx.normalPatchStarted = true;
+                cdnPatchCtx.bypassTriggered = false;
+                state.cdnBypassActive = false;
+                state.cdnBypassReason = '';
+
+                var blocked = isPrePatchBlockedByMaintenanceOrVerify();
+                if (state.skipCdnCheck && !blocked && hasLocal) {
+                    activateCdnBypass('skipCdnCheck');
+                    return;
+                }
+
+                // Clear stale recoverable prefetch error so normal patch gets a clean check first
+                try {
+                    var prevErr = cdnPatchCtx.origGetenv.call(G, 'patch.error', '');
+                    if (prevErr && isRecoverableCdnPatchError(prevErr)) {
+                        cdnPatchCtx.origSetenv.call(G, 'patch.error', '');
+                    }
+                } catch (_) {}
+
+                return origFn.apply(this, arguments);
+            };
+            wrapped.__smCdnHooked = true;
+            return wrapped;
+        }
+
+        var wrappedStartPatch = makeStartPatchWrapper(cdnPatchCtx.origStartPatch);
+
+        var wrappedGetenv = function (key) {
+            if (key === 'patch.error') {
+                var errVal = cdnPatchCtx.origGetenv.apply(this, arguments);
+                if (cdnPatchCtx.bypassTriggered) {
+                    return '';
+                }
+                if (errVal && isRecoverableCdnPatchError(errVal)) {
+                    if (canTriggerCdnBypassNow()) {
+                        activateCdnBypass(errVal);
+                        return '';
+                    }
+                    // Suppress leftover prefetch CDN error before TitleScenePre.startPatch()
+                    // ONLY when prefetch actually started and verinfo has no error,
+                    // without forging patch.status="complete" prematurely.
+                    var verinfoErr = '';
+                    try {
+                        verinfoErr = String(cdnPatchCtx.origGetenv.call(G, 'verinfo.error', '') || '');
+                    } catch (_) {}
+                    if (!cdnPatchCtx.normalPatchStarted &&
+                        cdnPatchCtx.prefetchStarted === true &&
+                        verinfoErr === '' &&
+                        (state.cdnBypass || state.skipCdnCheck) &&
+                        !isPrePatchBlockedByMaintenanceOrVerify() &&
+                        !isPatchDownloadCommitted() &&
+                        hasLocalSsraManifest()) {
+                        return '';
+                    }
+                }
+                return errVal;
+            }
+            if (key === 'patch.status') {
+                if (cdnPatchCtx.bypassTriggered &&
+                    cdnPatchCtx.normalPatchStarted &&
+                    (!G.pre || !G.pre.pause_director_after_draw) &&
+                    !isPrePatchBlockedByMaintenanceOrVerify()) {
+                    return 'complete';
+                }
+                var rawStatus = cdnPatchCtx.origGetenv.apply(this, arguments);
+                if (rawStatus) {
+                    var statusStr = String(rawStatus);
+                    if (statusStr === 'verifying_files') {
+                        cdnPatchCtx.verifySessionActive = true;
+                        cdnPatchCtx.downloadCommitted = true;
+                    } else if (PATCH_DOWNLOAD_ACTIVE_STATUS_RE.test(statusStr)) {
+                        cdnPatchCtx.downloadCommitted = true;
+                    }
+                }
+                return rawStatus;
+            }
+            return cdnPatchCtx.origGetenv.apply(this, arguments);
+        };
+        wrappedGetenv.__smCdnHooked = true;
+
+        var okStart = installGlobalWrapper('_start_patch', wrappedStartPatch);
+        var okGetenv = installGlobalWrapper('_getenv', wrappedGetenv);
+
+        if (cdnPatchCtx.origStartPatchDolphin) {
+            var wrappedStartPatchDolphin = makeStartPatchWrapper(cdnPatchCtx.origStartPatchDolphin);
+            installGlobalWrapper('_start_patch_dolphin', wrappedStartPatchDolphin);
+        }
+
+        if (cdnPatchCtx.origRestartContent) {
+            var wrappedRestartContent = function () {
+                resetCdnPatchCycle();
+                return cdnPatchCtx.origRestartContent.apply(this, arguments);
+            };
+            wrappedRestartContent.__smCdnHooked = true;
+            installGlobalWrapper('_restart_content', wrappedRestartContent);
+        }
+
+        if (okStart && okGetenv) {
+            cdnPatchCtx.installed = true;
+            state.hooks.cdnPatch = true;
+        } else {
+            if (!okStart) recordHookMissing('prePatch', '_start_patch(readonly)');
+            if (!okGetenv) recordHookMissing('prePatch', '_getenv(readonly)');
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Protection Guard, Scheduler Exemption & Effective TimeScale Calculation
     // -------------------------------------------------------------------------
     var exemptSchedRefIds = new Set();
     var _rawSetTimeScale = null;
     var _internalScaleBypass = false;
+    var _nextFallbackSchedId = 1;
+
+    function getSchedRefId(sched) {
+        if (!sched) return null;
+        var rid = getRefId(sched);
+        if (rid != null) return String(rid);
+        try {
+            if (!sched.__smSchedFallbackId) {
+                sched.__smSchedFallbackId = 'sm_sched_' + (_nextFallbackSchedId++);
+            }
+            return sched.__smSchedFallbackId;
+        } catch (_) {}
+        return null;
+    }
 
     function markExemptScheduler(sched) {
         if (!sched) return;
@@ -356,9 +794,10 @@
                 return origSet.apply(this, arguments);
             }
             if (val === 0) {
-                // Prevent EntityEnemy.enterWithAnimation (entity_enemy.js:373) from freezing a shared
-                // "default" ResourceScheduler while other staggered enemies are playing entrance motions.
-                if (state.enemyEnterFreezeSuppressDepth > 0 && (state.speed > 1.0 || shouldSkipAnimMode1())) {
+                // Synchronously suppress only EntityEnemy.enterWithAnimation's pre-await setTimeScale(0)
+                // on that enemy's own scheduler (entity_enemy.js:373) so modal popups are never blocked.
+                var rid = getSchedRefId(this);
+                if (rid != null && state.enemyEnterSuppressSchedIds[rid] > 0) {
                     return;
                 }
                 return origSet.call(this, 0);
@@ -385,6 +824,7 @@
     function computeGuardActive() {
         if (!state.autoGuard) return false;
         if (state.sparkSelectDepth > 0) return true;
+        if (state.multiplayLobbyDepth > 0) return true;
         try {
             var sm = state.refs.SchedulerManager || G.SchedulerManager;
             if (sm && sm.stop_scheduler_set && sm.stop_scheduler_set.size > 0) {
@@ -433,6 +873,116 @@
         return state.speed;
     }
 
+    function normalizeBoostPausedSnapshots(sm) {
+        try {
+            var bs = sm && sm.boost_state;
+            var snaps = bs && bs.paused_target_snapshots;
+            if (!snaps) return;
+            if (typeof snaps.forEach === 'function') {
+                snaps.forEach(function (entry) {
+                    if (entry && typeof entry.relative_time_scale === 'number' && entry.relative_time_scale !== 0) {
+                        entry.relative_time_scale = 1;
+                    }
+                });
+            } else if (typeof snaps === 'object') {
+                var keys = Object.keys(snaps);
+                for (var i = 0; i < keys.length; i++) {
+                    var entry = snaps[keys[i]];
+                    if (entry && typeof entry.relative_time_scale === 'number' && entry.relative_time_scale !== 0) {
+                        entry.relative_time_scale = 1;
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+
+    function applyScaleToAllSchedulers(target) {
+        var dir = cc.Director.getInstance();
+        if (!dir) return;
+
+        var mainSched = (typeof dir.getSchedulerByIndex === 'function')
+            ? dir.getSchedulerByIndex(0)
+            : dir.getScheduler();
+        if (mainSched && isValidObj(mainSched) && !isExemptScheduler(mainSched)) {
+            var cur = mainSched.getTimeScale();
+            if (cur > 0 && Math.abs(cur - target) > 0.001) {
+                setSchedulerScaleRaw(mainSched, target);
+            }
+        }
+
+        // Active Cocos scheduler if switched by tag (skip exempt tags 100/101/106!)
+        var activeSched = dir.getScheduler ? dir.getScheduler() : null;
+        if (activeSched && activeSched !== mainSched && isValidObj(activeSched) && !isExemptScheduler(activeSched)) {
+            var curAct = activeSched.getTimeScale();
+            if (curAct > 0 && Math.abs(curAct - target) > 0.001) {
+                setSchedulerScaleRaw(activeSched, target);
+            }
+        }
+
+        // Scale non-exempt tag schedulers (102 STORY, 103 PIECE, 104 TUTORIAL, 105 LIVEEVENT_BG)
+        if (typeof dir.getSchedulerByTag === 'function') {
+            for (var tIdx = 0; tIdx < SCALED_SC_TAGS.length; tIdx++) {
+                var tagSched = dir.getSchedulerByTag(SCALED_SC_TAGS[tIdx]);
+                if (tagSched && isValidObj(tagSched) && !isExemptScheduler(tagSched)) {
+                    var tCur = tagSched.getTimeScale();
+                    if (tCur > 0 && Math.abs(tCur - target) > 0.001) {
+                        setSchedulerScaleRaw(tagSched, target);
+                    }
+                }
+            }
+        }
+
+        var sm = state.refs.SchedulerManager || G.SchedulerManager;
+        if (sm) {
+            if (typeof sm.getAllResourceSchedulers === 'function') {
+                var resList = sm.getAllResourceSchedulers();
+                if (Array.isArray(resList)) {
+                    for (var i = 0; i < resList.length; i++) {
+                        var rs = resList[i];
+                        if (rs && isValidObj(rs) && !isExemptScheduler(rs)) {
+                            var rCur = rs.getTimeScale();
+                            if (rCur > 0 && Math.abs(rCur - target) > 0.001) {
+                                setSchedulerScaleRaw(rs, target);
+                            }
+                        }
+                    }
+                }
+            }
+            if (typeof sm.getStoryScheduler === 'function') {
+                var ss = sm.getStoryScheduler();
+                if (ss && isValidObj(ss) && !isExemptScheduler(ss)) {
+                    var sCur = typeof ss.getTimeScale === 'function' ? ss.getTimeScale() : 1;
+                    if (sCur > 0 && Math.abs(sCur - target) > 0.001) {
+                        setSchedulerScaleRaw(ss, target);
+                    }
+                }
+            }
+        }
+    }
+
+    function restoreVanillaBoostSpeed() {
+        var sm = state.refs.SchedulerManager || G.SchedulerManager;
+        var b = state.refs.Boost || G.Boost;
+        normalizeBoostPausedSnapshots(sm);
+        applyScaleToAllSchedulers(1.0);
+        // Reset boost_state.current_boost_rate to 1 so BoostSchedulerState.applyBoostRate(rate)
+        // never skips via (rate === prevRate) or divides normalized 1.0x schedulers by a stale prevRate!
+        try {
+            if (sm && sm.boost_state && typeof sm.boost_state.current_boost_rate === 'number') {
+                sm.boost_state.current_boost_rate = 1;
+            }
+        } catch (_) {}
+        try {
+            if (b && typeof b.applySpeedSetting === 'function') {
+                b.applySpeedSetting();
+            } else if (sm && typeof sm.restoreBoostRate === 'function' && b && typeof b.getEffectiveBaseRate === 'function') {
+                sm.restoreBoostRate(b.getEffectiveBaseRate());
+            } else if (b && typeof b.resetToBaseSpeed === 'function') {
+                b.resetToBaseSpeed();
+            }
+        } catch (_) {}
+    }
+
     var _inApplyScale = false;
     function applyTimeScaleNow() {
         if (_inApplyScale) return;
@@ -443,11 +993,18 @@
             var guardChanged = (guardNow !== state.guardActive);
             state.guardActive = guardNow;
 
-            // In real-time Co-Op Multiplay with Auto-Guard enabled, let server-forced multi_battle_speed stand
+            // In real-time Co-Op Multiplay with Auto-Guard enabled, normalize custom-scaled schedulers
+            // back to 1.0x first before letting Boost apply multi_battle_speed (prevents state.speed * 1.5x).
             if (state.autoGuard && isMultiplayForced()) {
+                if (!state._wasMultiplayForced || state._wasCustomScaled) {
+                    state._wasMultiplayForced = true;
+                    state._wasCustomScaled = false;
+                    restoreVanillaBoostSpeed();
+                }
                 if (guardChanged) refreshUI();
                 return;
             }
+            state._wasMultiplayForced = false;
 
             var target = getEffectiveSpeed();
             var dir = cc.Director.getInstance();
@@ -460,64 +1017,7 @@
             }
             state._wasCustomScaled = (state.speed > 1.0);
 
-            var mainSched = (typeof dir.getSchedulerByIndex === 'function')
-                ? dir.getSchedulerByIndex(0)
-                : dir.getScheduler();
-            if (mainSched && isValidObj(mainSched) && !isExemptScheduler(mainSched)) {
-                var cur = mainSched.getTimeScale();
-                if (cur !== 0 && Math.abs(cur - target) > 0.001) {
-                    setSchedulerScaleRaw(mainSched, target);
-                }
-            }
-
-            // Active Cocos scheduler if switched by tag (skip exempt tags 100/101/106!)
-            var activeSched = dir.getScheduler ? dir.getScheduler() : null;
-            if (activeSched && activeSched !== mainSched && isValidObj(activeSched) && !isExemptScheduler(activeSched)) {
-                var curAct = activeSched.getTimeScale();
-                if (curAct !== 0 && Math.abs(curAct - target) > 0.001) {
-                    setSchedulerScaleRaw(activeSched, target);
-                }
-            }
-
-            // Scale non-exempt tag schedulers (102 STORY, 103 PIECE, 104 TUTORIAL, 105 LIVEEVENT_BG)
-            if (typeof dir.getSchedulerByTag === 'function') {
-                for (var tIdx = 0; tIdx < SCALED_SC_TAGS.length; tIdx++) {
-                    var tagSched = dir.getSchedulerByTag(SCALED_SC_TAGS[tIdx]);
-                    if (tagSched && isValidObj(tagSched) && !isExemptScheduler(tagSched)) {
-                        var tCur = tagSched.getTimeScale();
-                        if (tCur !== 0 && Math.abs(tCur - target) > 0.001) {
-                            setSchedulerScaleRaw(tagSched, target);
-                        }
-                    }
-                }
-            }
-
-            var sm = state.refs.SchedulerManager || G.SchedulerManager;
-            if (sm) {
-                if (typeof sm.getAllResourceSchedulers === 'function') {
-                    var resList = sm.getAllResourceSchedulers();
-                    if (Array.isArray(resList)) {
-                        for (var i = 0; i < resList.length; i++) {
-                            var rs = resList[i];
-                            if (rs && isValidObj(rs) && !isExemptScheduler(rs)) {
-                                var rCur = rs.getTimeScale();
-                                if (rCur !== 0 && Math.abs(rCur - target) > 0.001) {
-                                    setSchedulerScaleRaw(rs, target);
-                                }
-                            }
-                        }
-                    }
-                }
-                if (typeof sm.getStoryScheduler === 'function') {
-                    var ss = sm.getStoryScheduler();
-                    if (ss && isValidObj(ss) && !isExemptScheduler(ss)) {
-                        var sCur = typeof ss.getTimeScale === 'function' ? ss.getTimeScale() : 1;
-                        if (sCur !== 0 && Math.abs(sCur - target) > 0.001) {
-                            setSchedulerScaleRaw(ss, target);
-                        }
-                    }
-                }
-            }
+            applyScaleToAllSchedulers(target);
 
             if (guardChanged) refreshUI();
         } catch (_) {
@@ -531,17 +1031,12 @@
         var prev = state.speed;
         state.speed = clamped;
         if (prev > 1.0 && clamped === 1.0) {
-            // Explicitly restore 1.0x on schedulers once, then invoke Boost.resetToBaseSpeed()
-            // so vanilla 2x (BoostSchedulerState.current_boost_rate) is cleanly re-applied without desync!
-            state._wasCustomScaled = true;
-            applyTimeScaleNow();
+            // Normalize paused_target_snapshots & non-paused schedulers back to 1.0x first,
+            // then restore vanilla Boost speed (including Chaos Acceleration 5.0x) via applySpeedSetting().
             state._wasCustomScaled = false;
-            try {
-                var b = state.refs.Boost || G.Boost;
-                if (b && typeof b.resetToBaseSpeed === 'function') {
-                    b.resetToBaseSpeed();
-                }
-            } catch (_) {}
+            if (!(state.autoGuard && isMultiplayForced()) && cc && cc.Director) {
+                restoreVanillaBoostSpeed();
+            }
         } else {
             applyTimeScaleNow();
         }
@@ -734,6 +1229,19 @@
     // -------------------------------------------------------------------------
     // Cocos2d-x Native Action Tween Compression (Mode 1 UI / Out-of-Battle Skip)
     // -------------------------------------------------------------------------
+    function isMiniGameScene() {
+        try {
+            var sm = G.SceneManager;
+            if (!sm) return false;
+            if (sm.isMiniGameNow) return true;
+            if (typeof sm.getCurrentSceneName === 'function') {
+                var sname = sm.getCurrentSceneName();
+                if (sname === 'rhythm_game' || sname === 'tycoon_rooty') return true;
+            }
+        } catch (_) {}
+        return false;
+    }
+
     function installCocosActionHooks() {
         if (state.hooks.cocosActions || !G.cc) return;
         var actionNames = ['DelayTime', 'FadeIn', 'FadeOut', 'MoveTo', 'MoveBy', 'ScaleTo', 'ScaleBy'];
@@ -744,7 +1252,7 @@
                 (function (targetCls) {
                     var origCreate = targetCls.create;
                     var wrapped = function (dur) {
-                        if (shouldSkipAnimMode1() && typeof dur === 'number' && dur > 0.016 && dur <= 3.0) {
+                        if (shouldSkipAnimMode1() && !isMiniGameScene() && typeof dur === 'number' && dur > 0.016 && dur <= 3.0) {
                             var args = Array.prototype.slice.call(arguments);
                             args[0] = 0.01;
                             return origCreate.apply(this, args);
@@ -1268,13 +1776,17 @@
                 tl.__smWrapped = true;
                 if (typeof tl.gotoFrameAndPlay === 'function') {
                     var origGoto = tl.gotoFrameAndPlay;
-                    tl.gotoFrameAndPlay = function (start, end, loop) {
-                        // Only fast-forward non-looping UI transition timelines in Mode 1
+                    tl.gotoFrameAndPlay = function () {
+                        // Only fast-forward non-looping UI transition timelines in Mode 1;
+                        // always reset setTimeSpeed(1) when reused for looping or outside Mode 1!
                         var isLoop = false;
-                        if (arguments.length === 2 && typeof end === 'boolean') isLoop = end;
-                        else if (arguments.length >= 3 && typeof loop === 'boolean') isLoop = loop;
-                        if (shouldSkipAnimMode1() && !isLoop && typeof this.setTimeSpeed === 'function') {
-                            try { this.setTimeSpeed(16); } catch (_) {}
+                        if (arguments.length === 1) {
+                            isLoop = true; // Cocos ActionTimeline::gotoFrameAndPlay(startIndex) defaults loop=true
+                        } else if (arguments.length >= 2 && typeof arguments[arguments.length - 1] === 'boolean') {
+                            isLoop = arguments[arguments.length - 1];
+                        }
+                        if (typeof this.setTimeSpeed === 'function') {
+                            try { this.setTimeSpeed((shouldSkipAnimMode1() && !isLoop) ? 16 : 1); } catch (_) {}
                         }
                         return origGoto.apply(this, arguments);
                     };
@@ -1282,8 +1794,9 @@
                 if (typeof tl.play === 'function') {
                     var origPlay = tl.play;
                     tl.play = function (animName, loop) {
-                        if (shouldSkipAnimMode1() && loop === false && typeof this.setTimeSpeed === 'function') {
-                            try { this.setTimeSpeed(16); } catch (_) {}
+                        var isLoop = (loop !== false);
+                        if (typeof this.setTimeSpeed === 'function') {
+                            try { this.setTimeSpeed((shouldSkipAnimMode1() && !isLoop) ? 16 : 1); } catch (_) {}
                         }
                         return origPlay.apply(this, arguments);
                     };
@@ -1458,7 +1971,7 @@
                         var sl = epUI.slots[si];
                         var dk = deck[si] || null;
                         var sd = (sl && sl.skill_data) || null;
-                        if (sl && sl.isUsed) {
+                        if (sl && sl.isUsed && sd !== dk) {
                             sl.isUsed = false; // Bypass BattleStageUIEpSkillSlot.setData same-(char_id,cost) early-return (e.g. REUSEABLE)
                             epDrifted = true;
                         }
@@ -1667,12 +2180,12 @@
             };
         }
 
-        // Mode 1 & Mode 2: Cutin WebP must NOT cancel selected card or lock deck touch
+        // Mode 1 ONLY: Skip WebP cutin; Mode 2 keeps normal WebP cutin & vanilla locks
         var origCutinWebp = mustFn('playCutinWebp');
         if (origCutinWebp) {
             proto.playCutinWebp = function () {
                 state.refs.BattleStageInst = this;
-                if (shouldSkipCardWait()) {
+                if (shouldSkipAnimMode1()) {
                     return;
                 }
                 return origCutinWebp.apply(this, arguments);
@@ -1962,6 +2475,10 @@
                 state.refs.BattleStageInst = this;
                 if (shouldSkipAnimMode1() && arg0) {
                     if (!this.map) return;
+                    if (arg0.owner && arg0.owner.combat_style === 1 /* CombatStyle.CLOSE_COMBAT */ &&
+                        typeof arg0.owner.procEndCloseCombat === 'function') {
+                        try { arg0.owner.procEndCloseCombat(this.map); } catch (_) {}
+                    }
                     this.doEndMotion(arg0);
                     if (typeof this.checkBattleEndDirection === 'function') {
                         this.checkBattleEndDirection();
@@ -1983,9 +2500,26 @@
             return;
         }
         var origPlayPenalty = BattleStageUI.prototype.playPenaltyCardEffect;
-        BattleStageUI.prototype.playPenaltyCardEffect = async function () {
-            // Mode 1: Skip BattleHelper.setBattleTimeScale(0) + 1500ms collapse card showcase (battle_stage_ui.js:2761-2768)
-            if (shouldSkipAnimMode1()) return;
+        BattleStageUI.prototype.playPenaltyCardEffect = async function (arg0) {
+            // Mode 1: Skip BattleHelper.setBattleTimeScale(0) + 1500ms collapse card showcase (battle_stage_ui.js:2857-2911)
+            // while preserving collapse_card lifecycle so removeCollapsePenaltyCard() cleans up without leaking CommonCardUI.
+            if (shouldSkipAnimMode1()) {
+                if (this.collapse_card && this.collapse_card.root && isValidObj(this.collapse_card.root)) {
+                    if (typeof this.removeCollapsePenaltyCard === 'function') {
+                        try { this.removeCollapsePenaltyCard(); } catch (_) {}
+                    } else if (typeof this.collapse_card.root.ejectFromParent === 'function') {
+                        try { this.collapse_card.root.ejectFromParent(); } catch (_) {}
+                        this.collapse_card = undefined;
+                    }
+                }
+                if (arg0) {
+                    if (arg0.root && isValidObj(arg0.root) && typeof arg0.root.setVisible === 'function') {
+                        try { arg0.root.setVisible(false); } catch (_) {}
+                    }
+                    this.collapse_card = arg0;
+                }
+                return;
+            }
             return origPlayPenalty.apply(this, arguments);
         };
         state.hooks.battleStageUI = true;
@@ -2091,19 +2625,35 @@
 
         var origEnterAnim = mustFn('enterWithAnimation');
         if (origEnterAnim) {
-            proto.enterWithAnimation = async function () {
+            proto.enterWithAnimation = function () {
                 var skipNow = shouldSkipAnimMode1();
-                state.enemyEnterFreezeSuppressDepth++;
-                if (skipNow) state.enemyEnterSkipDepth++;
+                var suppressRid = null;
+                if (!skipNow && state.speed > 1.0) {
+                    try {
+                        var sched = this.spine_body && typeof this.spine_body.getScheduler === 'function'
+                            ? this.spine_body.getScheduler()
+                            : null;
+                        suppressRid = getSchedRefId(sched);
+                    } catch (_) {}
+                }
+                if (suppressRid != null) {
+                    state.enemyEnterSuppressSchedIds[suppressRid] = (state.enemyEnterSuppressSchedIds[suppressRid] || 0) + 1;
+                }
+                var p;
                 try {
                     if (skipNow) {
-                        return await origEnterAnim.call(this, 0, 0.01);
+                        p = runWithDepth('enemyEnterSkipDepth', origEnterAnim, this, [0, 0.01]);
+                    } else {
+                        p = origEnterAnim.apply(this, arguments);
                     }
-                    return await origEnterAnim.apply(this, arguments);
                 } finally {
-                    if (skipNow && state.enemyEnterSkipDepth > 0) state.enemyEnterSkipDepth--;
-                    if (state.enemyEnterFreezeSuppressDepth > 0) state.enemyEnterFreezeSuppressDepth--;
+                    if (suppressRid != null) {
+                        var rem = (state.enemyEnterSuppressSchedIds[suppressRid] || 0) - 1;
+                        if (rem > 0) state.enemyEnterSuppressSchedIds[suppressRid] = rem;
+                        else delete state.enemyEnterSuppressSchedIds[suppressRid];
+                    }
                 }
+                return p;
             };
         }
 
@@ -2196,6 +2746,63 @@
             ok = false;
         }
 
+        // Guard against vanilla 100s waitLastCardResponse deadlock (battle_deck_ui.js:7419-7552):
+        // After a queued card writes `this.before_use_card_id = card.id` (L7425 / L7458), 6 early-return
+        // guards (L7439, L7444, L7453, L7472, L7489, L7495-7507) return false WITHOUT calling
+        // updateLastCardResponse(card.id, true) (unlike the CardUIState.USE guards at L7429 / L7463),
+        // stranding any subsequent queued card in waitLastCardResponse(100000) for 100s wall-clock.
+        var origTryUseCard = proto.tryUseCard;
+        if (typeof origTryUseCard === 'function') {
+            proto.tryUseCard = async function () {
+                var useCard = this.selected_card;
+                var card = useCard && useCard.card_ui && useCard.card_ui.card;
+                var cardId = (card && card.id != null) ? card.id : null;
+                var prevBeforeId = this.before_use_card_id;
+                var prevLastResponse = this._lastResponse;
+                var dispatched = false;
+                try {
+                    var res = await origTryUseCard.apply(this, arguments);
+                    dispatched = (res === true);
+                    return res;
+                } finally {
+                    if (!dispatched && cardId != null && this.before_use_card_id === cardId &&
+                        (!useCard || typeof useCard.getState !== 'function' || useCard.getState() !== CARD_UI_STATE_USE)) {
+                        if (prevLastResponse === false && prevBeforeId != null && prevBeforeId !== cardId) {
+                            // Counterexample 2: this non-dispatched call clobbered another in-flight Card A's
+                            // before_use_card_id; restore Card A's ID and do NOT mark cardId responded.
+                            this.before_use_card_id = prevBeforeId;
+                        } else {
+                            // Counterexamples 1 & 3: own early return or recycled card.id with stale false entry.
+                            var existing = (this._response_card_map && typeof this._response_card_map.get === 'function')
+                                ? this._response_card_map.get(cardId)
+                                : undefined;
+                            if (!existing) {
+                                if (this._lastResponse === true) {
+                                    if (typeof this.updateLastCardResponse === 'function') {
+                                        this.updateLastCardResponse(cardId, true);
+                                    } else if (this._response_card_map && typeof this._response_card_map.set === 'function') {
+                                        this._response_card_map.set(cardId, true);
+                                    }
+                                } else if (prevBeforeId === cardId || prevBeforeId == null) {
+                                    if (typeof this.updateLastCardResponse === 'function') {
+                                        this.updateLastCardResponse(cardId, true);
+                                    } else {
+                                        this._lastResponse = true;
+                                        if (this._response_card_map && typeof this._response_card_map.set === 'function') {
+                                            this._response_card_map.set(cardId, true);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+        } else {
+            recordHookMissing('BattleCardDeckUI', 'tryUseCard');
+            ok = false;
+        }
+
         if (ok) state.hooks.battleDeckUI = true;
     }
 
@@ -2237,6 +2844,32 @@
         return tok;
     }
 
+    function cleanupLiveShaderPostProcess(sc, cmd, data) {
+        if (!sc || !data || data.end_value == null || data.end_value > 0) return;
+        var poolKey = SHADER_CMD_TO_POOL_KEY[cmd];
+        if (!poolKey || !sc.post_process_pool) return;
+        var pp = sc.post_process_pool[poolKey];
+        if (!pp) return;
+        try {
+            var rootNode = null;
+            var gop = state.refs.GameObjectProvider || G.GameObjectProvider;
+            if (gop && typeof gop.getObject === 'function') {
+                rootNode = gop.getObject('ROOT_NODE');
+            }
+            if (!rootNode && state.refs.BattleStageInst) {
+                rootNode = state.refs.BattleStageInst.root_node;
+            }
+            if (rootNode && isValidObj(rootNode) && typeof rootNode.removePostProcess === 'function') {
+                rootNode.removePostProcess(pp);
+            } else if (typeof sc.removePostProcess === 'function') {
+                sc.removePostProcess(pp, poolKey);
+            } else if (typeof pp.setActive === 'function') {
+                pp.setActive(false);
+            }
+        } catch (_) {}
+        try { sc.post_process_pool[poolKey] = undefined; } catch (_) {}
+    }
+
     function hookUnitedAndAnimationNode(animMod, unitedMod) {
         if (unitedMod && !state.hooks.unitedComponent) {
             var UnitedComponent = unitedMod.UnitedComponent;
@@ -2265,11 +2898,18 @@
                 }
 
                 // Mode 1: Suppress slow-mo & camera shake using exact PRESET_COMMAND_STATE.END (7)
+                // (Primary Mode 1 path intercepts slow in playTokenStartState via __smFastEnd so
+                // tickUpdate:297 cannot overwrite END(7) back to DURING(3); keep direct-caller fallback.)
                 var origSlow = mustUFn('slow');
                 if (origSlow) {
                     uProto.slow = async function (data) {
                         if (shouldSkipAnimMode1()) {
-                            if (data) data.node_state = PRESET_STATE_END;
+                            if (data) {
+                                data.__smFastEnd = true;
+                                data.completed = true;
+                                data.pending = false;
+                                data.node_state = PRESET_STATE_END;
+                            }
                             return;
                         }
                         return origSlow.apply(this, arguments);
@@ -2335,6 +2975,17 @@
                     uProto.playTokenStartState = function (data, dt) {
                         if (shouldSkipAnimMode1() && data) {
                             var cmd = data.cmd;
+                            // Mode 1: Route slow & all 10 async ShaderComponent tokens through __smFastEnd ->
+                            // playTokenDuringState so tickUpdate:297 does not overwrite synchronous END(7)
+                            // back to DURING(3) (which zombifies shader tokens for 60s waitForCommand/waitForTotalCommand).
+                            if (cmd === 'slow' || MODE1_FAST_END_SHADER_CMDS[cmd]) {
+                                if (MODE1_FAST_END_SHADER_CMDS[cmd]) {
+                                    var sc = this.shader_component || (this.owner && this.owner.shader_component);
+                                    cleanupLiveShaderPostProcess(sc, cmd, data);
+                                }
+                                data.__smFastEnd = true;
+                                return false;
+                            }
                             if (data.__smSkipBody && cmd === 'ani') {
                                 if (typeof this.getTokensByTypes === 'function') {
                                     var prevAnis = this.getTokensByTypes(['ani']);
@@ -2408,14 +3059,25 @@
                     };
                 }
 
+                if (typeof uProto.startPreset === 'function') {
+                    var origStartPreset = uProto.startPreset;
+                    uProto.startPreset = function () {
+                        this._smLastHitDelay = 0;
+                        return origStartPreset.apply(this, arguments);
+                    };
+                }
+
                 // Mode 1: Compress HIT / HIT_EX / EXIT delays -> instant damage & target hit VFX!
                 var origAddHit = mustUFn('addHitData');
                 if (origAddHit) {
                     uProto.addHitData = function (cmdName, hitObj, lastIdx, currIdx, opts) {
                         var tok = origAddHit.apply(this, arguments);
                         if (shouldSkipAnimMode1() && tok) {
-                            tok.delay = (typeof currIdx === 'number' ? currIdx : 0) * 16;
+                            var idx = (typeof currIdx === 'number' ? currIdx : 0);
+                            if (idx === 0) this._smLastHitDelay = 0;
+                            tok.delay = idx * 16;
                             tok.motion_delay = 0;
+                            this._smLastHitDelay = Math.max(this._smLastHitDelay || 0, tok.delay);
                         }
                         return tok;
                     };
@@ -2440,7 +3102,9 @@
                 if (origAddExit) {
                     uProto.addExitEvent = function (cmdName, delay) {
                         if (shouldSkipAnimMode1()) {
-                            return origAddExit.call(this, cmdName, 24);
+                            var exitDelay = Math.max(24, (this._smLastHitDelay || 0) + 16);
+                            this._smLastHitDelay = 0;
+                            return origAddExit.call(this, cmdName, exitDelay);
                         }
                         return origAddExit.apply(this, arguments);
                     };
@@ -2559,6 +3223,15 @@
                     }
                     return elapsed;
                 };
+                if (typeof aProto.endCommand === 'function') {
+                    var origEndCmd = aProto.endCommand;
+                    aProto.endCommand = function () {
+                        if (this.united_component) {
+                            this.united_component._smLastHitDelay = 0;
+                        }
+                        return origEndCmd.apply(this, arguments);
+                    };
+                }
                 state.hooks.animationNode = true;
             }
         }
@@ -2635,7 +3308,10 @@
                 }
                 proto[mName] = async function (tok) {
                     if (shouldSkipAnimMode1()) {
+                        cleanupLiveShaderPostProcess(this, mName, tok);
                         if (tok) {
+                            tok.__smFastEnd = true;
+                            tok.completed = true;
                             tok.pending = false;
                             tok.node_state = PRESET_STATE_END;
                         }
@@ -2646,6 +3322,133 @@
             })(ppMethods[i]);
         }
         if (ok) state.hooks.shaderComponent = true;
+    }
+
+    function hookGameCardSelectUIModule(mod) {
+        if (!mod || state.hooks.gameCardSelectUI) return;
+        var GameCardSelectUI = mod.GameCardSelectUI;
+        if (!GameCardSelectUI || typeof GameCardSelectUI.createNonbattleUI !== 'function') {
+            recordHookMissing('GameCardSelectUI', 'createNonbattleUI');
+            return;
+        }
+        var origCreateNonbattleUI = GameCardSelectUI.createNonbattleUI;
+        GameCardSelectUI.createNonbattleUI = function (arg0) {
+            // Vanilla game_card_select_ui.js:280 clears transition_type = [] for R_SPARK (0)
+            // but omits R_SPARK_AGAIN (2), causing Popup.ShowOverlayWithParam to inject FadeIn_1
+            // (90ms sleep + 150ms fade). In Cocos2d-x, ejectFromParent() -> non-cascading
+            // SkeletonBoneNode_v3 preserves stale low _displayedOpacity when cards mount mid-fade
+            // (leaving ghost/invisible cards after popup_body finishes fading in).
+            if (arg0 && arg0.ui_type === CARD_SELECT_UI_R_SPARK_AGAIN && arg0.transition_type == null) {
+                arg0.transition_type = [];
+            }
+            return origCreateNonbattleUI.apply(this, arguments);
+        };
+        state.hooks.gameCardSelectUI = true;
+    }
+
+    function hookGameCardSelectUIRSparkModule(mod) {
+        if (!mod || state.hooks.gameCardSelectUIRSpark) return;
+        var GameCardSelectUIRSpark = mod.GameCardSelectUIRSpark || G.GameCardSelectUIRSpark;
+        if (!GameCardSelectUIRSpark || typeof GameCardSelectUIRSpark.createUI !== 'function') {
+            recordHookMissing('GameCardSelectUIRSpark', 'createUI');
+            return;
+        }
+        var origCreateUI = GameCardSelectUIRSpark.createUI;
+        var clearNextLoadTransition = false;
+        if (GameCardSelectUIRSpark.prototype &&
+            typeof GameCardSelectUIRSpark.prototype.load === 'function' &&
+            !GameCardSelectUIRSpark.prototype.load.__smHooked) {
+            var origLoad = GameCardSelectUIRSpark.prototype.load;
+            var wrappedLoad = function () {
+                if (clearNextLoadTransition) {
+                    this.transition_type = [];
+                    if (this.param && typeof this.param === 'object') {
+                        this.param.transition_type = [];
+                    }
+                }
+                return origLoad.apply(this, arguments);
+            };
+            wrappedLoad.__smHooked = true;
+            GameCardSelectUIRSpark.prototype.load = wrappedLoad;
+        }
+        GameCardSelectUIRSpark.createUI = function (arg0) {
+            var shouldClear = !!(arg0 && arg0.transition_type == null);
+            if (shouldClear) {
+                arg0.transition_type = [];
+            }
+            var prevClear = clearNextLoadTransition;
+            if (shouldClear) clearNextLoadTransition = true;
+            try {
+                return origCreateUI.apply(this, arguments);
+            } finally {
+                clearNextLoadTransition = prevClear;
+            }
+        };
+        state.hooks.gameCardSelectUIRSpark = true;
+    }
+
+    function hookRSparkManagerModule(mod) {
+        if (!mod || state.hooks.rSparkManager) return;
+        var RSparkManager = mod.RSparkManager || G.RSparkManager;
+        if (!RSparkManager || typeof RSparkManager.createRSparkSelectPopup !== 'function') {
+            recordHookMissing('RSparkManager', 'createRSparkSelectPopup');
+            return;
+        }
+        var origCreateRSparkSelectPopup = RSparkManager.createRSparkSelectPopup;
+        RSparkManager.createRSparkSelectPopup = function (arg0) {
+            var released = false;
+            var releaseSparkGuard = function () {
+                if (released) return;
+                released = true;
+                state.sparkSelectDepth = Math.max(0, state.sparkSelectDepth - 1);
+                applyTimeScaleNow();
+            };
+            state.sparkSelectDepth++;
+            applyTimeScaleNow();
+            if (arg0 && typeof arg0 === 'object') {
+                var origCloseEvent = arg0.close_event;
+                arg0.close_event = function () {
+                    releaseSparkGuard();
+                    if (typeof origCloseEvent === 'function') {
+                        return origCloseEvent.apply(this, arguments);
+                    }
+                };
+            }
+            var res;
+            try {
+                res = origCreateRSparkSelectPopup.apply(this, arguments);
+            } catch (err) {
+                releaseSparkGuard();
+                throw err;
+            }
+            if (!res) {
+                releaseSparkGuard();
+            }
+            return res;
+        };
+        state.hooks.rSparkManager = true;
+    }
+
+    function hookMultiplayLobbyModule(mod) {
+        if (!mod || state.hooks.multiplayLobby) return;
+        var MultiplayLobby = mod.MultiplayLobby || G.MultiplayLobby;
+        if (!MultiplayLobby || !MultiplayLobby.prototype || typeof MultiplayLobby.prototype.pollLoop !== 'function') {
+            recordHookMissing('MultiplayLobby', 'pollLoop');
+            return;
+        }
+        var proto = MultiplayLobby.prototype;
+        var origPollLoop = proto.pollLoop;
+        proto.pollLoop = async function () {
+            state.multiplayLobbyDepth++;
+            applyTimeScaleNow();
+            try {
+                return await origPollLoop.apply(this, arguments);
+            } finally {
+                state.multiplayLobbyDepth = Math.max(0, state.multiplayLobbyDepth - 1);
+                applyTimeScaleNow();
+            }
+        };
+        state.hooks.multiplayLobby = true;
     }
 
     function hookGameResDBInstance(rdb) {
@@ -3373,13 +4176,6 @@
             if (!ExecutionExchange.prototype.execute.__smPreviewGuardHooked) {
                 var origExecute = ExecutionExchange.prototype.execute;
                 var wrappedExecute = async function (ctxName, params) {
-                    var waitDeadline = Date.now() + 1500;
-                    while (previewGuardState.inGetCardPreview > 0 && previewGuardState.activePromise && Date.now() < waitDeadline) {
-                        if (DeferredCardPreview && typeof DeferredCardPreview.discard === 'function') {
-                            try { DeferredCardPreview.discard(this.uctx); } catch (_) {}
-                        }
-                        await waitActivePreviewSettled(Math.max(50, waitDeadline - Date.now()));
-                    }
                     var dcpLocked = false;
                     if (DeferredCardPreview && typeof DeferredCardPreview.beginCommand === 'function') {
                         try {
@@ -3388,6 +4184,10 @@
                         } catch (_) {}
                     }
                     try {
+                        var waitDeadline = Date.now() + 1500;
+                        while (previewGuardState.inGetCardPreview > 0 && previewGuardState.activePromise && Date.now() < waitDeadline) {
+                            await waitActivePreviewSettled(Math.max(50, waitDeadline - Date.now()));
+                        }
                         if (previewGuardState.inGetCardPreview === 0) {
                             healLeakedPreview(
                                 resolveWtFromUctx(this.uctx),
@@ -3476,6 +4276,11 @@
                 'gamecore/contents/battle_worktable.ts',    // 31
                 'gamecore/battle/card_proc.ts',             // 32
                 'game/ingame/battle/deferred_card_preview.ts', // 33
+                'game_ui/game_card_select_ui.ts',           // 34
+                'game_ui/game_card_select_ui_r_spark.ts',   // 35
+                'game/r_spark_manager.ts',                  // 36
+                'game/multiplay/multiplay_lobby.ts',        // 37
+                'game/ingame/game_object_provider.ts',      // 38
             ];
             var results = await Promise.all(moduleSpecs.map(function (p) {
                 return loadGameModule(ML, p);
@@ -3512,6 +4317,13 @@
             }
             hookBattleDiagModules(results[24], results[25], results[26], results[27], results[28], results[29], results[30]);
             hookPreviewGuardModules(results[31], results[32], results[33], results[30]);
+            hookGameCardSelectUIModule(results[34]);
+            hookGameCardSelectUIRSparkModule(results[35]);
+            hookRSparkManagerModule(results[36]);
+            hookMultiplayLobbyModule(results[37]);
+            if (results[38] && results[38].GameObjectProvider) {
+                state.refs.GameObjectProvider = results[38].GameObjectProvider;
+            }
 
             state.mainLoaded = true;
             applyTimeScaleNow();
@@ -3558,7 +4370,9 @@
     // -------------------------------------------------------------------------
     // Floating Touch / Mouse Overlay UI + PC Hotkeys (F7..F12)
     // -------------------------------------------------------------------------
+    var UI_CDN_SHIFT = 54;
     var UI_AI_SHIFT = 0;
+    var UI_BOTTOM_SHIFT = UI_CDN_SHIFT + UI_AI_SHIFT;
 
     var uiNodes = {
         root: null,
@@ -3574,6 +4388,10 @@
         m2Label: null,
         t2sBg: null,
         t2sLabel: null,
+        cdnBypassBg: null,
+        cdnBypassLabel: null,
+        skipCdnBg: null,
+        skipCdnLabel: null,
         kbListener: null,
         afterUpdateListener: null,
     };
@@ -3581,7 +4399,7 @@
     var PILL_W = 186;
     var PILL_H = 56;
     var PANEL_W = 476;
-    var PANEL_H = 228 + UI_AI_SHIFT;
+    var PANEL_H = 228 + UI_BOTTOM_SHIFT;
     var SLIDER_X = 68;
     var SLIDER_LEN = 296;
 
@@ -3695,7 +4513,7 @@
             }
             if (uiNodes.sliderThumb && isValidObj(uiNodes.sliderThumb)) {
                 var pct = Math.max(0, Math.min(1, (state.speed - 1.0) / 9.0));
-                setPos(uiNodes.sliderThumb, SLIDER_X + pct * SLIDER_LEN - 12, 146 + UI_AI_SHIFT);
+                setPos(uiNodes.sliderThumb, SLIDER_X + pct * SLIDER_LEN - 12, 146 + UI_BOTTOM_SHIFT);
             }
 
             for (var i = 0; i < uiNodes.presetBgs.length; i++) {
@@ -3725,6 +4543,34 @@
             }
             if (uiNodes.t2sLabel && isValidObj(uiNodes.t2sLabel)) {
                 uiNodes.t2sLabel.setString('繁转简: ' + (state.t2s ? 'ON' : 'OFF'));
+            }
+
+            var isBypassedBySkip = !!(state.cdnBypassActive && state.cdnBypassReason.indexOf('skipCdnCheck') === 0);
+            var isBypassedByCdnError = !!(state.cdnBypassActive && !isBypassedBySkip);
+            if (uiNodes.cdnBypassBg && isValidObj(uiNodes.cdnBypassBg)) {
+                if (state.cdnBypass && isBypassedByCdnError) {
+                    setBoxColor(uiNodes.cdnBypassBg, 36, 148, 128);
+                } else if (state.cdnBypass) {
+                    setBoxColor(uiNodes.cdnBypassBg, 42, 122, 92);
+                } else {
+                    setBoxColor(uiNodes.cdnBypassBg, 45, 48, 60);
+                }
+            }
+            if (uiNodes.cdnBypassLabel && isValidObj(uiNodes.cdnBypassLabel)) {
+                uiNodes.cdnBypassLabel.setString('CDN403放行: ' + (state.cdnBypass ? (isBypassedByCdnError ? '已放行' : 'ON') : 'OFF'));
+            }
+
+            if (uiNodes.skipCdnBg && isValidObj(uiNodes.skipCdnBg)) {
+                if (state.skipCdnCheck && isBypassedBySkip) {
+                    setBoxColor(uiNodes.skipCdnBg, 192, 126, 32);
+                } else if (state.skipCdnCheck) {
+                    setBoxColor(uiNodes.skipCdnBg, 168, 108, 28);
+                } else {
+                    setBoxColor(uiNodes.skipCdnBg, 45, 48, 60);
+                }
+            }
+            if (uiNodes.skipCdnLabel && isValidObj(uiNodes.skipCdnLabel)) {
+                uiNodes.skipCdnLabel.setString('跳过CDN检查: ' + (state.skipCdnCheck ? (isBypassedBySkip ? '已跳过' : 'ON(不发)') : 'OFF'));
             }
 
         } catch (_) {}
@@ -3825,7 +4671,7 @@
         // Slider Title
         var sLbl = createLabelNode('全局倍速: 1.0x', 20);
         if (sLbl) {
-            setPos(sLbl, PANEL_W / 2, 198 + UI_AI_SHIFT);
+            setPos(sLbl, PANEL_W / 2, 198 + UI_BOTTOM_SHIFT);
             panel.addChild(sLbl, 2);
             uiNodes.sliderLabel = sLbl;
         }
@@ -3834,7 +4680,7 @@
         var minusBtn = createTouchBox(44, 38, makeColor(44, 50, 64, 255), function () {
             setUserSpeed(state.speed - 0.5);
         });
-        setPos(minusBtn, 14, 140 + UI_AI_SHIFT);
+        setPos(minusBtn, 14, 140 + UI_BOTTOM_SHIFT);
         var minusTxt = createLabelNode('-', 28);
         if (minusTxt) { setPos(minusTxt, 22, 19); minusBtn.addChild(minusTxt, 2); }
         panel.addChild(minusBtn, 2);
@@ -3842,23 +4688,23 @@
         var plusBtn = createTouchBox(44, 38, makeColor(44, 50, 64, 255), function () {
             setUserSpeed(state.speed + 0.5);
         });
-        setPos(plusBtn, PANEL_W - 58, 140 + UI_AI_SHIFT);
+        setPos(plusBtn, PANEL_W - 58, 140 + UI_BOTTOM_SHIFT);
         var plusTxt = createLabelNode('+', 26);
         if (plusTxt) { setPos(plusTxt, 22, 19); plusBtn.addChild(plusTxt, 2); }
         panel.addChild(plusBtn, 2);
 
         var sliderHit = createTouchBox(SLIDER_LEN + 24, 42, makeColor(28, 34, 46, 255), null);
-        setPos(sliderHit, SLIDER_X - 12, 138 + UI_AI_SHIFT);
+        setPos(sliderHit, SLIDER_X - 12, 138 + UI_BOTTOM_SHIFT);
         panel.addChild(sliderHit, 2);
 
         var track = cc.LayerColor.create(makeColor(95, 110, 135, 255));
         setSize(track, SLIDER_LEN, 8);
-        setPos(track, SLIDER_X, 155 + UI_AI_SHIFT);
+        setPos(track, SLIDER_X, 155 + UI_BOTTOM_SHIFT);
         panel.addChild(track, 3);
 
         var thumb = cc.LayerColor.create(makeColor(110, 235, 180, 255));
         setSize(thumb, 24, 28);
-        setPos(thumb, SLIDER_X - 12, 146 + UI_AI_SHIFT);
+        setPos(thumb, SLIDER_X - 12, 146 + UI_BOTTOM_SHIFT);
         panel.addChild(thumb, 4);
         uiNodes.sliderThumb = thumb;
 
@@ -3889,7 +4735,7 @@
                 var pBox = createTouchBox(pw, 40, makeColor(42, 46, 58, 255), function () {
                     setUserSpeed(val);
                 });
-                setPos(pBox, startX + idx * (pw + gap), 84 + UI_AI_SHIFT);
+                setPos(pBox, startX + idx * (pw + gap), 84 + UI_BOTTOM_SHIFT);
                 var pTxt = createLabelNode(val + 'x', 21);
                 if (pTxt) {
                     setPos(pTxt, pw / 2, 20);
@@ -3904,7 +4750,7 @@
         var m1Box = createTouchBox(140, 48, makeColor(45, 48, 60, 255), function () {
             toggleMode1();
         });
-        setPos(m1Box, 16, 18 + UI_AI_SHIFT);
+        setPos(m1Box, 16, 18 + UI_BOTTOM_SHIFT);
         var m1Txt = createLabelNode('跳动画: OFF', 19);
         if (m1Txt) {
             setPos(m1Txt, 70, 24);
@@ -3917,7 +4763,7 @@
         var m2Box = createTouchBox(140, 48, makeColor(45, 48, 60, 255), function () {
             toggleMode2();
         });
-        setPos(m2Box, 168, 18 + UI_AI_SHIFT);
+        setPos(m2Box, 168, 18 + UI_BOTTOM_SHIFT);
         var m2Txt = createLabelNode('丝滑牌: OFF', 19);
         if (m2Txt) {
             setPos(m2Txt, 70, 24);
@@ -3930,7 +4776,7 @@
         var t2sBox = createTouchBox(140, 48, makeColor(46, 142, 96, 255), function () {
             toggleT2S();
         });
-        setPos(t2sBox, 320, 18 + UI_AI_SHIFT);
+        setPos(t2sBox, 320, 18 + UI_BOTTOM_SHIFT);
         var t2sTxt = createLabelNode('繁转简: ON', 19);
         if (t2sTxt) {
             setPos(t2sTxt, 70, 24);
@@ -3939,6 +4785,33 @@
         }
         panel.addChild(t2sBox, 2);
         uiNodes.t2sBg = t2sBox;
+
+        // Bottom CDN Patch Recovery Row: [CDN403放行: ON] [跳过CDN检查: OFF]
+        var cdnBypassBox = createTouchBox(216, 42, makeColor(42, 122, 92, 255), function () {
+            toggleCdnBypass();
+        });
+        setPos(cdnBypassBox, 16, 16);
+        var cdnBypassTxt = createLabelNode('CDN403放行: ON', 17);
+        if (cdnBypassTxt) {
+            setPos(cdnBypassTxt, 108, 21);
+            cdnBypassBox.addChild(cdnBypassTxt, 2);
+            uiNodes.cdnBypassLabel = cdnBypassTxt;
+        }
+        panel.addChild(cdnBypassBox, 2);
+        uiNodes.cdnBypassBg = cdnBypassBox;
+
+        var skipCdnBox = createTouchBox(216, 42, makeColor(45, 48, 60, 255), function () {
+            toggleSkipCdnCheck();
+        });
+        setPos(skipCdnBox, 244, 16);
+        var skipCdnTxt = createLabelNode('跳过CDN检查: OFF', 17);
+        if (skipCdnTxt) {
+            setPos(skipCdnTxt, 108, 21);
+            skipCdnBox.addChild(skipCdnTxt, 2);
+            uiNodes.skipCdnLabel = skipCdnTxt;
+        }
+        panel.addChild(skipCdnBox, 2);
+        uiNodes.skipCdnBg = skipCdnBox;
 
 
         repositionPanel();
@@ -4033,6 +4906,7 @@
     // Bootstrap Entry
     // -------------------------------------------------------------------------
     loadConfig();
+    installCdnPatchHooks();
     installConsoleDiagHook();
     setupLocalizationTraps();
     setupModuleLoaderTrap();

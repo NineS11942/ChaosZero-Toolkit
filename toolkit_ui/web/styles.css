@@ -158,6 +158,7 @@ input:disabled {
   display: flex;
   align-items: center;
   min-width: 0;
+  overflow: hidden;
   cursor: default;
 }
 
@@ -166,6 +167,7 @@ input:disabled {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .brand-mark {
@@ -178,6 +180,7 @@ input:disabled {
   align-items: baseline;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
   flex-wrap: nowrap;
 }
 
@@ -196,6 +199,8 @@ input:disabled {
   font-weight: 400;
   color: var(--text-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar-actions {
@@ -374,6 +379,10 @@ input:disabled {
   order: -1;
 }
 
+.deck-actions [hidden] {
+  display: none;
+}
+
 /* ── Integrated Path Bar ──────────────────────────────────────────────── */
 
 .path-row {
@@ -470,6 +479,24 @@ input:disabled {
 .telemetry-cell:last-child {
   border-right: 0;
   padding-right: 20px;
+}
+
+.telemetry-cell-action {
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease-out), box-shadow var(--t-fast) var(--ease-out);
+}
+
+.telemetry-cell-action:hover {
+  background-color: var(--bg-elevated);
+}
+
+.telemetry-cell-action.is-alert {
+  background-color: rgba(251, 191, 36, 0.08);
+  box-shadow: inset 0 -2px 0 var(--status-warn);
+}
+
+.telemetry-cell-action.is-alert:hover {
+  background-color: rgba(251, 191, 36, 0.14);
 }
 
 .telemetry-label {
@@ -926,6 +953,44 @@ input:disabled {
   color: var(--text-primary);
 }
 
+.btn-stove-alert {
+  background-color: rgba(201, 64, 38, 0.16);
+  border: 1px solid rgba(224, 80, 51, 0.62);
+  color: #FFD7CE;
+  font-weight: 600;
+}
+
+.btn-stove-alert:hover:not(:disabled) {
+  background-color: rgba(201, 64, 38, 0.26);
+  border-color: var(--accent-track);
+  color: #FFFFFF;
+}
+
+.btn-admin-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  background-color: rgba(251, 191, 36, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  border-radius: var(--radius-ctrl);
+  color: var(--status-warn);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out);
+}
+
+.btn-admin-warn:hover:not(:disabled) {
+  background-color: rgba(251, 191, 36, 0.22);
+  border-color: rgba(251, 191, 36, 0.72);
+}
+
+.btn-admin-warn[hidden] {
+  display: none;
+}
+
 .btn-danger-ghost:hover:not(:disabled) {
   background-color: rgba(248, 113, 113, 0.1);
   color: var(--status-err);
@@ -1159,6 +1224,10 @@ input:disabled {
   display: none;
 }
 
+#modalBackdrop {
+  z-index: 80;
+}
+
 .modal-dialog {
   width: 100%;
   max-width: 460px;
@@ -1346,6 +1415,7 @@ input:disabled {
   font-size: var(--text-sm);
   color: var(--text-primary);
   line-height: 1.5;
+  white-space: pre-line;
   word-break: break-word;
 }
 
@@ -1387,7 +1457,7 @@ input:disabled {
   position: fixed;
   right: 24px;
   bottom: 20px;
-  z-index: 70;
+  z-index: 90;
   padding: 10px 16px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-strong);
@@ -1415,6 +1485,42 @@ input:disabled {
 }
 
 /* ── Responsive Breakpoints (Compact Desktop & 390px Mobile Verification) ── */
+
+@media (max-width: 960px) {
+  .topbar {
+    gap: 8px;
+    padding-left: 14px;
+  }
+
+  .topbar-brand {
+    gap: 8px;
+  }
+
+  .brand-wordmark {
+    font-size: 16px;
+  }
+
+  .brand-meta {
+    display: none;
+  }
+
+  .topbar-actions {
+    gap: 5px;
+    padding-right: 2px;
+  }
+
+  .topbar-actions .btn-admin-warn,
+  .topbar-actions .btn-update,
+  .topbar-actions .btn-ghost,
+  .topbar-actions .btn-outline {
+    padding: 0 8px;
+    gap: 5px;
+  }
+
+  .win-btn {
+    width: 38px;
+  }
+}
 
 @media (max-width: 860px), (max-height: 640px) {
   html,
@@ -1499,9 +1605,21 @@ input:disabled {
 
 @media (max-width: 600px) {
   .topbar {
+    height: auto;
+    min-height: 48px;
     padding: 10px 14px;
     flex-wrap: wrap;
     gap: 10px;
+  }
+
+  .topbar-actions {
+    flex-wrap: wrap;
+    width: 100%;
+    padding-right: 0;
+  }
+
+  .win-controls {
+    display: none;
   }
 
   .brand-meta {
@@ -1652,6 +1770,12 @@ input:disabled {
   }
 
   .telemetry-strip-4 .telemetry-cell:nth-child(n+3) {
+    border-bottom: 0;
+  }
+
+  .telemetry-strip-4 .telemetry-cell:last-child {
+    grid-column: auto;
+    border-right: 0;
     border-bottom: 0;
   }
 

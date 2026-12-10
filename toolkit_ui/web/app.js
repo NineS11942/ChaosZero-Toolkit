@@ -23,12 +23,18 @@
 
   const state = {
     preset: { ...DEFAULT_PRESET },
+    status: null,
     isBusy: false,
     isPatched: false,
+    exeExists: false,
     sessionValid: false,
+    sessionRegion: "",
+    isAdmin: true,
+    loginPending: false,
+    loginAttemptActive: false,
+    loginCancelling: false,
     previewMode: false,
     updateUrl: REPO_URL + "/releases/latest",
-    autoLaunchAfterLogin: false,
     otpChallenge: null,
   };
 
@@ -43,10 +49,12 @@
     btnWinClose: $("btnWinClose"),
     resizeGrip: $("resizeGrip"),
     inputGameBin: $("inputGameBin"),
+    btnAdminWarn: $("btnAdminWarn"),
     btnUpdateNotice: $("btnUpdateNotice"),
     updateNoticeLabel: $("updateNoticeLabel"),
     btnDonate: $("btnDonate"),
     btnRelogin: $("btnRelogin"),
+    btnReloginLabel: $("btnReloginLabel"),
     btnRefresh: $("btnRefresh"),
     btnBrowse: $("btnBrowse"),
     btnAutoFind: $("btnAutoFind"),
@@ -59,8 +67,10 @@
     stProcSub: $("stProcSub"),
     stZhtVal: $("stZhtVal"),
     stZhtSub: $("stZhtSub"),
+    cellAuth: $("cellAuth"),
     stAuthVal: $("stAuthVal"),
     stAuthSub: $("stAuthSub"),
+    btnDeckLogin: $("btnDeckLogin"),
     btnInstall: $("btnInstall"),
     btnInstallLabel: $("btnInstallLabel"),
     btnLaunch: $("btnLaunch"),
@@ -153,6 +163,12 @@
 
   function updateDeckAndActions(st, fullyPatched, pids) {
     state.isPatched = fullyPatched;
+    state.exeExists = Boolean(st.exe_exists);
+
+    el.btnRelogin.classList.toggle("btn-stove-alert", !state.sessionValid);
+    if (el.btnReloginLabel) {
+      el.btnReloginLabel.textContent = state.sessionValid ? "切换 STOVE 账号" : "登录 STOVE 账号";
+    }
 
     if (!st.exe_exists) {
       const hasPath = Boolean(el.inputGameBin.value.trim());
@@ -161,10 +177,11 @@
         "点击下方「自动扫描」快速检索，或点击「浏览目录」手动选择 ChaosZeroNightmare 安装路径。",
         hasPath ? "err" : "warn"
       );
+      el.btnDeckLogin.hidden = true;
       el.btnInstall.className = "btn-primary";
       el.btnLaunch.className = "btn-secondary";
       el.btnInstallLabel.textContent = "一键安装补丁";
-      el.btnLaunchLabel.textContent = "免 STOVE 启动";
+      el.btnLaunchLabel.textContent = state.sessionValid ? "免 STOVE 启动" : "需先登录 STOVE";
       return;
     }
 
@@ -185,15 +202,33 @@
         el.btnInstallLabel.textContent = "一键安装补丁";
       }
       el.btnInstall.className = "btn-primary";
+      el.btnDeckLogin.hidden = state.sessionValid;
+      el.btnDeckLogin.className = "btn-secondary";
       el.btnLaunch.className = "btn-secondary";
-      el.btnLaunchLabel.textContent = "免 STOVE 启动";
+      el.btnLaunchLabel.textContent = state.sessionValid ? "免 STOVE 启动" : "需先登录 STOVE";
       return;
     }
 
+    el.btnInstallLabel.textContent = pids.length > 0 ? "热更新脚本" : "更新补丁";
+
+    if (!state.sessionValid) {
+      el.btnDeckLogin.hidden = false;
+      el.btnDeckLogin.className = "btn-primary";
+      el.btnInstall.className = "btn-secondary";
+      el.btnLaunch.className = "btn-secondary";
+      el.btnLaunchLabel.textContent = "需先登录 STOVE";
+      setDeckSummary(
+        "请先登录 STOVE 账号",
+        "补丁已就绪，支持 STOVE 账密或 Google 授权，登录后方可启动游戏。",
+        "warn"
+      );
+      return;
+    }
+
+    el.btnDeckLogin.hidden = true;
     el.btnLaunch.className = "btn-primary";
     el.btnInstall.className = "btn-secondary";
     el.btnLaunchLabel.textContent = "免 STOVE 启动游戏";
-    el.btnInstallLabel.textContent = pids.length > 0 ? "热更新脚本" : "更新补丁";
 
     if (pids.length > 0) {
       const pidText = pids.slice(0, 2).map((p) => p[0]).join(", ");
@@ -201,12 +236,6 @@
         "游戏正在运行中",
         `检测到游戏进程 PID ${pidText}。可点击「热更新脚本」更新外置加速与汉化模块（重启生效）。`,
         "warn"
-      );
-    } else if (!st.session_valid) {
-      setDeckSummary(
-        "补丁就绪，待登录 STOVE",
-        "支持 STOVE 账密登录或 Google 浏览器授权，首次登录后即可免客户端直接启动。",
-        "info"
       );
     } else {
       setDeckSummary(
@@ -217,8 +246,24 @@
     }
   }
 
+  function syncInteractiveDisabled() {
+    document.querySelectorAll("[data-lockable]").forEach((node) => {
+      node.disabled = state.isBusy;
+    });
+    const launchBlocked = state.isBusy || !state.sessionValid || !state.exeExists;
+    el.btnLaunch.disabled = launchBlocked;
+    if (!state.exeExists) {
+      el.btnLaunch.title = "请先定位游戏目录";
+    } else if (!state.sessionValid) {
+      el.btnLaunch.title = "请先登录 STOVE 账号后再启动游戏";
+    } else {
+      el.btnLaunch.title = "";
+    }
+  }
+
   function applyStatus(st, applyPreset = false) {
     if (!st) return;
+    state.status = { ...st };
 
     if (st.bin_dir) {
       el.inputGameBin.value = st.bin_dir;
@@ -261,13 +306,17 @@
     }
 
     state.sessionValid = Boolean(st.session_valid);
+    state.sessionRegion = st.session_valid ? String(st.session_region || "GL") : "";
     if (st.session_valid) {
-      setTelemetry(el.stAuthVal, el.stAuthSub, "凭证有效", `区域 ${st.session_region || "GL"}`, "ok");
+      setTelemetry(el.stAuthVal, el.stAuthSub, "凭证有效", `区域 ${state.sessionRegion} · 点击切换`, "ok");
+      el.cellAuth.classList.remove("is-alert");
     } else {
-      setTelemetry(el.stAuthVal, el.stAuthSub, "未登录", "支持 STOVE 账密 / Google", "info");
+      setTelemetry(el.stAuthVal, el.stAuthSub, "未登录 · 点此登录", "登录后方可启动游戏", "warn");
+      el.cellAuth.classList.add("is-alert");
     }
 
     updateDeckAndActions(st, fullyPatched, pids);
+    syncInteractiveDisabled();
 
     if (applyPreset && st.preset && Object.keys(st.preset).length > 0) {
       applySettings(st.preset);
@@ -276,9 +325,7 @@
 
   function setBusy(busy) {
     state.isBusy = Boolean(busy);
-    document.querySelectorAll("[data-lockable]").forEach((node) => {
-      node.disabled = state.isBusy;
-    });
+    syncInteractiveDisabled();
     el.btnRefresh.classList.toggle("is-spinning", state.isBusy);
   }
 
@@ -341,7 +388,13 @@
 
   function closeModal() {
     el.modalBackdrop.hidden = true;
-    activeModalClose = null;
+    if (!el.loginBackdrop.hidden) {
+      activeModalClose = requestCloseLoginModal;
+    } else if (!el.donateBackdrop.hidden) {
+      activeModalClose = closeDonateModal;
+    } else {
+      activeModalClose = null;
+    }
   }
 
   function closeDonateModal() {
@@ -363,12 +416,17 @@
   }
 
   function setLoginSubmitting(submitting) {
-    el.inputStoveId.disabled = submitting;
-    el.inputStovePwd.disabled = submitting;
-    el.inputStoveOtp.disabled = submitting;
-    el.btnLoginSubmit.disabled = submitting;
-    el.btnLoginGoogle.disabled = submitting;
-    if (submitting) {
+    state.loginPending = Boolean(submitting);
+    el.inputStoveId.disabled = state.loginPending;
+    el.inputStovePwd.disabled = state.loginPending;
+    el.inputStoveOtp.disabled = state.loginPending;
+    el.btnLoginSubmit.disabled = state.loginPending;
+    el.btnLoginGoogle.disabled = state.loginPending;
+    el.tabLoginStove.disabled = state.loginPending;
+    el.tabLoginGoogle.disabled = state.loginPending;
+    el.btnLoginCancel.textContent = state.loginPending ? "取消登录" : "取消";
+    el.btnLoginGoogleCancel.textContent = state.loginPending ? "取消登录" : "取消";
+    if (state.loginPending) {
       el.btnLoginSubmit.textContent = state.otpChallenge ? "正在校验验证码..." : "正在登录...";
       el.btnLoginGoogle.textContent = "等待浏览器授权...";
     } else {
@@ -378,6 +436,7 @@
   }
 
   function switchLoginTab(mode) {
+    if (state.loginPending) return;
     const isStove = mode !== "google";
     el.tabLoginStove.classList.toggle("is-active", isStove);
     el.tabLoginStove.setAttribute("aria-selected", String(isStove));
@@ -392,31 +451,90 @@
 
   function closeLoginModal() {
     el.loginBackdrop.hidden = true;
-    state.autoLaunchAfterLogin = false;
     state.otpChallenge = null;
+    state.loginAttemptActive = false;
     el.loginOtpBox.hidden = true;
     el.inputStoveOtp.value = "";
+    el.btnLoginClose.disabled = false;
+    el.btnLoginCancel.disabled = false;
+    el.btnLoginGoogleCancel.disabled = false;
     setLoginFeedback(el.loginFeedback, "");
     setLoginFeedback(el.loginGoogleFeedback, "");
     setLoginSubmitting(false);
-    if (activeModalClose === closeLoginModal) {
-      activeModalClose = null;
+    if (activeModalClose === requestCloseLoginModal || activeModalClose === closeLoginModal) {
+      activeModalClose = !el.modalBackdrop.hidden ? closeModal : null;
     }
   }
 
-  function openLoginModal(autoLaunch = false) {
+  async function requestCloseLoginModal() {
+    if (state.loginCancelling) return;
+    const wasPending = state.loginPending || state.loginAttemptActive;
+    if (wasPending) {
+      state.loginCancelling = true;
+      el.btnLoginClose.disabled = true;
+      el.btnLoginCancel.disabled = true;
+      el.btnLoginGoogleCancel.disabled = true;
+      el.btnLoginCancel.textContent = "正在取消...";
+      el.btnLoginGoogleCancel.textContent = "正在取消...";
+      try {
+        if (hasBackend() && typeof api().cancel_login === "function") {
+          await api().cancel_login();
+        }
+      } catch (_) {
+        // Ignore bridge errors while cancelling
+      } finally {
+        state.loginCancelling = false;
+        state.loginAttemptActive = false;
+        el.btnLoginClose.disabled = false;
+        el.btnLoginCancel.disabled = false;
+        el.btnLoginGoogleCancel.disabled = false;
+      }
+      closeLoginModal();
+      showToast("已取消登录", "warn");
+      return;
+    }
+    state.loginAttemptActive = false;
+    closeLoginModal();
+  }
+
+  function openLoginModal() {
     closeModal();
     closeDonateModal();
-    state.autoLaunchAfterLogin = Boolean(autoLaunch);
     state.otpChallenge = null;
+    state.loginAttemptActive = false;
     el.loginOtpBox.hidden = true;
     el.inputStoveOtp.value = "";
     setLoginFeedback(el.loginFeedback, "");
     setLoginFeedback(el.loginGoogleFeedback, "");
     setLoginSubmitting(false);
     el.loginBackdrop.hidden = false;
-    activeModalClose = closeLoginModal;
+    activeModalClose = requestCloseLoginModal;
     switchLoginTab("stove");
+  }
+
+  function openAdminWarningModal() {
+    if (state.isBusy) return;
+    openModal({
+      title: "建议以管理员身份运行",
+      body: "检测到当前未以管理员权限启动。安装/还原补丁或免 STOVE 启动游戏时可能被系统权限拦截，建议一键提权重启。",
+      actions: [
+        { label: "暂不提权", style: "outline" },
+        {
+          label: "以管理员身份重启",
+          style: "primary",
+          onClick: async () => {
+            if (!hasBackend() || typeof api().restart_as_admin !== "function") {
+              showToast("提权重启仅在桌面端运行可用", "warn");
+              return;
+            }
+            const res = await api().restart_as_admin();
+            if (res && res.ok === false) {
+              showToast(res.error || "未能获取管理员权限", "warn");
+            }
+          },
+        },
+      ],
+    });
   }
 
   function openDonateModal() {
@@ -483,6 +601,7 @@
         setProgress(data.value, data.text);
         break;
       case "busy":
+        if (state.loginCancelling && data.busy) break;
         setBusy(data.busy);
         break;
       case "status":
@@ -550,6 +669,7 @@
       }
     });
 
+    el.btnAdminWarn.addEventListener("click", openAdminWarningModal);
     el.btnUpdateNotice.addEventListener("click", () => openExternalUrl(state.updateUrl));
     el.btnDonate.addEventListener("click", openDonateModal);
     el.btnDonateClose.addEventListener("click", closeDonateModal);
@@ -558,9 +678,17 @@
     el.btnRefresh.addEventListener("click", onRefreshStatus);
     el.btnBrowse.addEventListener("click", onBrowse);
     el.btnAutoFind.addEventListener("click", onAutoFind);
+    el.btnDeckLogin.addEventListener("click", onReloginStove);
     el.btnInstall.addEventListener("click", onInstallPatch);
     el.btnLaunch.addEventListener("click", onDirectLaunch);
     el.btnRelogin.addEventListener("click", onReloginStove);
+    el.cellAuth.addEventListener("click", onReloginStove);
+    el.cellAuth.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        onReloginStove();
+      }
+    });
     el.btnRestore.addEventListener("click", onRestoreVanilla);
 
     el.modalBackdrop.addEventListener("click", (ev) => {
@@ -576,27 +704,23 @@
     });
 
     el.loginBackdrop.addEventListener("click", (ev) => {
-      if (ev.target === el.loginBackdrop && !state.isBusy) {
-        closeLoginModal();
+      if (ev.target === el.loginBackdrop) {
+        requestCloseLoginModal();
       }
     });
-    el.btnLoginClose.addEventListener("click", () => {
-      if (!state.isBusy) closeLoginModal();
-    });
-    el.btnLoginCancel.addEventListener("click", () => {
-      if (!state.isBusy) closeLoginModal();
-    });
-    el.btnLoginGoogleCancel.addEventListener("click", () => {
-      if (!state.isBusy) closeLoginModal();
-    });
+    el.btnLoginClose.addEventListener("click", requestCloseLoginModal);
+    el.btnLoginCancel.addEventListener("click", requestCloseLoginModal);
+    el.btnLoginGoogleCancel.addEventListener("click", requestCloseLoginModal);
     el.tabLoginStove.addEventListener("click", () => switchLoginTab("stove"));
     el.tabLoginGoogle.addEventListener("click", () => switchLoginTab("google"));
     el.paneLoginStove.addEventListener("submit", onSubmitStovePassword);
     el.btnLoginGoogle.addEventListener("click", onTriggerGoogleLogin);
 
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && activeModalClose && !state.isBusy) {
-        activeModalClose();
+      if (ev.key === "Escape" && activeModalClose) {
+        if (activeModalClose === requestCloseLoginModal || activeModalClose === closeModal || !state.isBusy) {
+          activeModalClose();
+        }
       }
     });
   }
@@ -665,20 +789,57 @@
   }
 
   function handleStoveLoginResult(data) {
+    if (state.loginCancelling) return;
     const st = String(data.status || "");
-    const shouldLaunch = state.autoLaunchAfterLogin;
-    if (st === "ok") {
+    const isOk = st === "ok" || data.ok === true;
+    if (isOk) {
+      const region = String(data.region || state.sessionRegion || "GL");
       state.sessionValid = true;
+      state.sessionRegion = region;
+      state.loginAttemptActive = false;
       el.inputStovePwd.value = "";
       closeLoginModal();
-      if (shouldLaunch && hasBackend()) {
-        setTimeout(() => {
-          api().direct_launch(collectPreset());
-        }, 120);
+      setTelemetry(
+        el.stAuthVal,
+        el.stAuthSub,
+        "凭证有效",
+        `区域 ${region} · 点击切换`,
+        "ok"
+      );
+      el.cellAuth.classList.remove("is-alert");
+      el.btnRelogin.classList.remove("btn-stove-alert");
+      if (el.btnReloginLabel) el.btnReloginLabel.textContent = "切换 STOVE 账号";
+      if (state.status) {
+        state.status = {
+          ...state.status,
+          session_valid: true,
+          session_region: region,
+        };
+        const fullyPatched = Boolean(
+          state.status.exe_exists && state.status.exe_patched && state.status.speedmod_js_exists
+        );
+        const pids = Array.isArray(state.status.running_pids) ? state.status.running_pids : [];
+        updateDeckAndActions(state.status, fullyPatched, pids);
+      } else {
+        updateDeckAndActions(
+          {
+            exe_exists: state.exeExists,
+            exe_patched: state.isPatched,
+            speedmod_js_exists: state.isPatched,
+            running_pids: [],
+            session_valid: true,
+            session_region: region,
+          },
+          state.isPatched,
+          []
+        );
       }
+      syncInteractiveDisabled();
       return;
     }
 
+    if (el.loginBackdrop.hidden && !state.loginAttemptActive) return;
+    state.loginAttemptActive = false;
     setLoginSubmitting(false);
     if (st === "otp_required") {
       state.otpChallenge = {
@@ -709,7 +870,8 @@
   async function onDirectLaunch() {
     if (state.isBusy) return;
     if (!state.sessionValid) {
-      openLoginModal(true);
+      showToast("请先登录 STOVE 账号后再启动游戏", "warn");
+      openLoginModal();
       return;
     }
     const preset = collectPreset();
@@ -724,19 +886,23 @@
 
   function onReloginStove() {
     if (state.isBusy) return;
-    openLoginModal(false);
+    openLoginModal();
   }
 
   async function onSubmitStovePassword(ev) {
     ev.preventDefault();
-    if (state.isBusy) return;
+    if (state.isBusy || state.loginPending || state.loginCancelling) return;
 
     if (state.otpChallenge) {
       const otpCode = el.inputStoveOtp.value.trim();
       setLoginFeedback(el.loginFeedback, "正在校验二步验证码...", "info");
+      state.loginAttemptActive = true;
       setLoginSubmitting(true);
       if (!hasBackend()) {
-        setTimeout(() => handleStoveLoginResult({ status: "ok", method: "stove" }), 400);
+        setTimeout(() => {
+          if (!state.loginAttemptActive) return;
+          handleStoveLoginResult({ status: "ok", method: "stove", region: "HK" });
+        }, 400);
         return;
       }
       const res = await api().verify_stove_otp(
@@ -747,6 +913,7 @@
         el.inputGameBin.value.trim()
       );
       if (res && res.ok === false) {
+        state.loginAttemptActive = false;
         setLoginSubmitting(false);
         setLoginFeedback(el.loginFeedback, res.error || "校验失败", "err");
       }
@@ -762,33 +929,41 @@
     }
 
     setLoginFeedback(el.loginFeedback, "正在校验账号，如触发风控将自动弹出 STOVE 安全验证窗口...", "info");
+    state.loginAttemptActive = true;
     setLoginSubmitting(true);
     if (!hasBackend()) {
       setTimeout(() => {
+        if (!state.loginAttemptActive) return;
         appendLog(nowTs(), "ok", "预览模式：模拟 STOVE 账密登录完成。");
-        handleStoveLoginResult({ status: "ok", method: "stove" });
+        handleStoveLoginResult({ status: "ok", method: "stove", region: "HK" });
       }, 400);
       return;
     }
 
     const res = await api().login_stove_password(uid, pwd, el.inputGameBin.value.trim());
     if (res && res.ok === false) {
+      state.loginAttemptActive = false;
       setLoginSubmitting(false);
       setLoginFeedback(el.loginFeedback, res.error || "提交失败", "err");
     }
   }
 
   async function onTriggerGoogleLogin() {
-    if (state.isBusy) return;
+    if (state.isBusy || state.loginPending || state.loginCancelling) return;
     setLoginFeedback(el.loginGoogleFeedback, "正在打开系统默认浏览器，请在网页中完成 Google 登录...", "info");
+    state.loginAttemptActive = true;
     setLoginSubmitting(true);
     if (!hasBackend()) {
       appendLog(nowTs(), "step", "预览模式：拉起浏览器进行 Google 授权。");
-      setTimeout(() => handleStoveLoginResult({ status: "ok", method: "google" }), 400);
+      setTimeout(() => {
+        if (!state.loginAttemptActive) return;
+        handleStoveLoginResult({ status: "ok", method: "google", region: "HK" });
+      }, 400);
       return;
     }
     const res = await api().relogin_stove(el.inputGameBin.value.trim());
     if (res && res.ok === false) {
+      state.loginAttemptActive = false;
       setLoginSubmitting(false);
       setLoginFeedback(el.loginGoogleFeedback, "当前有任务正在执行，请稍候。", "warn");
     }
@@ -856,6 +1031,11 @@
           if (Array.isArray(res.logs)) {
             res.logs.forEach((item) => appendLog(item.ts, item.level, item.msg));
           }
+          state.isAdmin = res.is_admin !== false;
+          el.btnAdminWarn.hidden = state.isAdmin;
+          if (!state.isAdmin) {
+            openAdminWarningModal();
+          }
         }
       } catch (err) {
         appendLog(nowTs(), "error", `初始化失败: ${err}`);
@@ -864,10 +1044,31 @@
     }
 
     state.previewMode = true;
-    applyStatus(PREVIEW_STATUS, false);
-    appendLog(nowTs(), "info", "ChaosZero Toolkit v3.2.1 完全免费开源 (github.com/NineS11942/ChaosZero-Toolkit)，付费购得请立即退款。");
+    const qp = new URLSearchParams(window.location.search);
+    const previewStatus = { ...PREVIEW_STATUS };
+    if (qp.get("unauth") === "1") {
+      previewStatus.session_valid = false;
+      previewStatus.session_region = "";
+    }
+    if (qp.get("unpatched") === "1") {
+      previewStatus.exe_patched = false;
+      previewStatus.speedmod_js_exists = false;
+    }
+    applyStatus(previewStatus, false);
+    state.isAdmin = qp.get("nonadmin") !== "1";
+    el.btnAdminWarn.hidden = state.isAdmin;
+    appendLog(nowTs(), "info", "ChaosZero Toolkit v3.2.2 完全免费开源 (github.com/NineS11942/ChaosZero-Toolkit)，付费购得请立即退款。");
     appendLog(nowTs(), "ok", "已自动识别游戏目录: C:\\Games\\ChaosZeroNightmare\\bin");
     appendLog(nowTs(), "info", "状态刷新完成: EXE=已注入, 繁中分卷=14, 运行进程=0");
+    if (!state.isAdmin) {
+      appendLog(nowTs(), "warn", "当前未以管理员身份运行，修改游戏目录或免 STOVE 启动可能因权限不足失败，建议点击顶栏提权重启。");
+      if (qp.get("modal") === "admin") {
+        openAdminWarningModal();
+      }
+    }
+    if (qp.get("modal") === "login") {
+      openLoginModal();
+    }
   }
 
   let booted = false;

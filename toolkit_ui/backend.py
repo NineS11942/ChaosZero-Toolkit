@@ -18,10 +18,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import string
 import struct
+import subprocess
 import sys
+import threading
 import time
 import zipfile
 from dataclasses import dataclass
@@ -122,6 +125,75 @@ def save_ui_settings(data: dict) -> None:
         )
     except Exception:
         pass
+
+
+def is_running_as_admin() -> bool:
+    """Return True if the current process has Windows Administrator privileges."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin() -> tuple[bool, str]:
+    """Prompt UAC elevation and relaunch this executable/script with Administrator rights."""
+    try:
+        if getattr(sys, "frozen", False):
+            exe = str(Path(sys.executable).resolve())
+            params = subprocess.list2cmdline(sys.argv[1:])
+            cwd = str(Path(sys.executable).resolve().parent)
+        else:
+            exe = str(Path(sys.executable).resolve())
+            script = str(Path(sys.argv[0]).resolve())
+            params = subprocess.list2cmdline([script, *sys.argv[1:]])
+            cwd = os.getcwd()
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        raw_rc = shell32.ShellExecuteW(None, "runas", exe, params, cwd, 1)
+        rc = int(raw_rc or 0) & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1)
+        if rc <= 32:
+            return False, "未能获取管理员权限（可能已取消 UAC 确认）。"
+        return True, ""
+    except Exception as exc:
+        return False, f"提权重启失败: {exc}"
+
+
+def has_valid_stove_session() -> tuple[bool, str]:
+    """Return (is_valid, region_code) based on persisted stove_session.json."""
+    sess_file = get_session_path()
+    if not sess_file.is_file():
+        return False, ""
+    try:
+        sess = json.loads(sess_file.read_text("utf-8"))
+        if not isinstance(sess, dict):
+            return False, ""
+        refresh_token = str(sess.get("refresh_token") or "").strip()
+        access_token = str(sess.get("access_token") or "").strip()
+        if not refresh_token:
+            if not access_token:
+                return False, ""
+            raw_exp = sess.get("expires_at")
+            if raw_exp not in (None, "") and not isinstance(raw_exp, bool):
+                try:
+                    exp_ts = float(raw_exp)
+                except (ValueError, TypeError):
+                    exp_ts = None
+                if exp_ts is not None and exp_ts <= time.time() + 30:
+                    return False, ""
+        member = sess.get("member") if isinstance(sess.get("member"), dict) else {}
+        region = str(member.get("country_cd") or sess.get("country_cd") or "GL")
+        return True, region
+    except Exception:
+        pass
+    return False, ""
 
 
 def sha256_file(path: Path) -> str:
@@ -323,16 +395,7 @@ def inspect_game_dir(bin_dir: Path) -> GameStatus:
         except Exception:
             st.preset = {}
 
-    sess_file = get_session_path()
-    if sess_file.is_file():
-        try:
-            sess = json.loads(sess_file.read_text("utf-8"))
-            if sess.get("refresh_token") or sess.get("access_token"):
-                st.session_valid = True
-                member = sess.get("member") or {}
-                st.session_region = str(member.get("country_cd") or sess.get("country_cd") or "GL")
-        except Exception:
-            pass
+    st.session_valid, st.session_region = has_valid_stove_session()
 
     return st
 
@@ -340,6 +403,23 @@ def inspect_game_dir(bin_dir: Path) -> GameStatus:
 # ---------------------------------------------------------------------------
 # Patch Install / Preset Write / Restore / Direct Launch
 # ---------------------------------------------------------------------------
+_EXT_JS_BLOCK_RE = re.compile(
+    r"(?m)^// === ([A-Z0-9_]+)_BEGIN ===\r?\n.*?^// === \1_END ===\r?\n?",
+    re.DOTALL,
+)
+
+
+def _extract_external_js_blocks(dst_js: Path) -> list[str]:
+    """Preserve third-party delimited plugin blocks appended to speedmod.js."""
+    if not dst_js.is_file():
+        return []
+    try:
+        old_text = dst_js.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    return [m.group(0).strip("\r\n") for m in _EXT_JS_BLOCK_RE.finditer(old_text)]
+
+
 def write_preset_and_js(bin_dir: Path, preset: dict) -> tuple[Path, Path]:
     payload = {
         "version": 3,
@@ -362,7 +442,15 @@ def write_preset_and_js(bin_dir: Path, preset: dict) -> tuple[Path, Path]:
 
     src_js = get_bundled_pc_js()
     dst_js = bin_dir / "speedmod.js"
-    shutil.copyfile(src_js, dst_js)
+    ext_blocks = _extract_external_js_blocks(dst_js)
+    if ext_blocks:
+        base_text = src_js.read_text(encoding="utf-8")
+        if base_text and not base_text.endswith("\n"):
+            base_text += "\n"
+        merged = base_text + "\n" + "\n\n".join(ext_blocks) + "\n"
+        dst_js.write_text(merged, encoding="utf-8", newline="\n")
+    else:
+        shutil.copyfile(src_js, dst_js)
     return dst_js, preset_path
 
 
@@ -533,6 +621,8 @@ def launch_game_direct(
     bin_dir: Path,
     force_login: bool = False,
     auth_only: bool = False,
+    cancel_event: threading.Event | None = None,
+    log_cb: Callable[[str], None] | None = None,
 ) -> int:
     import direct_launch as dl
 
@@ -542,13 +632,17 @@ def launch_game_direct(
         session_path=sess_path,
         force_login=force_login,
         login_timeout=300,
+        cancel_event=cancel_event,
+        allow_interactive_login=bool(force_login or auth_only),
+        allow_cached_game_token_on_network_error=not (force_login or auth_only),
+        log_cb=log_cb,
     )
     req_info = dl.build_required_info(caller_detail, session, tok)
     if auth_only:
-        print(
+        dl._emit_log(
             f"[AUTH] 登录凭证已刷新保存! member_no={req_info['member_no']}, "
             f"region={req_info['country_cd']}, token={dl.mask_token(req_info['access_token'])}",
-            flush=True,
+            log_cb,
         )
         return 0
     return dl.launch_game(
@@ -556,6 +650,7 @@ def launch_game_direct(
         req_info=req_info,
         pipe_timeout=35,
         wait_after=0.0,
+        log_cb=log_cb,
     )
 
 
@@ -563,6 +658,8 @@ def stove_password_login(
     user_id: str,
     password: str,
     captcha_token: str = "",
+    cancel_event: threading.Event | None = None,
+    log_cb: Callable[[str], None] | None = None,
 ) -> dict:
     import direct_launch as dl
 
@@ -571,6 +668,8 @@ def stove_password_login(
         user_id=user_id,
         password=password,
         captcha_token=captcha_token,
+        cancel_event=cancel_event,
+        log_cb=log_cb,
     )
 
 
@@ -579,6 +678,8 @@ def stove_otp_login(
     otp_session: str,
     verify_type: str = "OTP",
     otp_code: str = "",
+    cancel_event: threading.Event | None = None,
+    log_cb: Callable[[str], None] | None = None,
 ) -> dict:
     import direct_launch as dl
 
@@ -588,4 +689,6 @@ def stove_otp_login(
         otp_session=otp_session,
         verify_type=verify_type,
         otp_code=otp_code,
+        cancel_event=cancel_event,
+        log_cb=log_cb,
     )

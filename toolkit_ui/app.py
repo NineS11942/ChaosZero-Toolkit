@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ChaosZero Toolkit v3.2.1: 卡俄斯：零号梦魇 一体化桌面启动器 (Open-Source Edition)
+ChaosZero Toolkit v3.2.2: 卡俄斯：零号梦魇 一体化桌面启动器 (Open-Source Edition)
 基于 pywebview (Edge WebView2) 构建，业务逻辑复用 toolkit_ui/backend.py。
 """
 
@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ if sys.stderr is None:
 import backend  # noqa: E402
 
 WINDOW_TITLE = "ChaosZero Toolkit"
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.2.2"
 GITHUB_REPO = "NineS11942/ChaosZero-Toolkit"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -110,18 +111,16 @@ def _serialize_status(st: backend.GameStatus) -> dict[str, Any]:
     }
 
 
-class LogRedirector:
-    """Thread-safe stdout/stderr redirector into WebView log console."""
+@dataclass
+class _LoginAttempt:
+    """Encapsulated state for a single interactive STOVE/Google login attempt."""
 
-    def __init__(self, callback):
-        self.callback = callback
-
-    def write(self, text: str) -> None:
-        if text:
-            self.callback(text)
-
-    def flush(self) -> None:
-        pass
+    seq: int
+    busy_tok: int
+    cancel_evt: threading.Event = field(default_factory=threading.Event)
+    captcha_child: Any = None
+    captcha_done_evt: threading.Event | None = None
+    cancelled: bool = False
 
 
 class ToolkitAPI:
@@ -133,6 +132,10 @@ class ToolkitAPI:
         self._current_bin: str = str(self._settings.get("game_bin", "") or "")
         self._busy_lock = threading.Lock()
         self._is_busy: bool = False
+        self._busy_token: int = 0
+        self._login_lock = threading.Lock()
+        self._login_seq: int = 0
+        self._active_login: _LoginAttempt | None = None
         self._update_check_started: bool = False
         self._is_maximized: bool = False
         self._normal_bounds: tuple[int, int, int, int] | None = None
@@ -222,7 +225,13 @@ class ToolkitAPI:
             self._is_maximized = not self._is_maximized
         return {"maximized": self._is_maximized}
 
+    def on_window_closing(self) -> bool:
+        """Called by pywebview window.events.closing."""
+        self.cancel_login()
+        return True
+
     def win_close(self) -> None:
+        self.cancel_login()
         if self._window is not None:
             threading.Thread(target=self._window.destroy, daemon=True).start()
 
@@ -258,18 +267,149 @@ class ToolkitAPI:
     def _toast(self, msg: str, tone: str = "ok") -> None:
         self._emit("toast", {"msg": msg, "tone": tone})
 
-    def _acquire_busy(self) -> bool:
+    def _acquire_busy(self) -> int:
         with self._busy_lock:
             if self._is_busy:
-                return False
+                return 0
             self._is_busy = True
+            self._busy_token += 1
+            tok = self._busy_token
         self._emit("busy", {"busy": True})
-        return True
+        return tok
 
-    def _release_busy(self) -> None:
+    def _release_busy(self, tok: int | None = None) -> None:
+        should_emit = False
         with self._busy_lock:
+            if not self._is_busy:
+                return
+            if tok is not None and tok != self._busy_token:
+                return
             self._is_busy = False
-        self._emit("busy", {"busy": False})
+            should_emit = True
+        if should_emit:
+            self._emit("busy", {"busy": False})
+
+    def _make_raw_log_cb(self):
+        def _cb(text: str) -> None:
+            msg = str(text)
+            if not msg.endswith("\n"):
+                msg += "\n"
+            self._raw_log(msg)
+
+        return _cb
+
+    def _begin_login_attempt(self, busy_tok: int) -> _LoginAttempt:
+        with self._login_lock:
+            self._login_seq += 1
+            attempt = _LoginAttempt(seq=self._login_seq, busy_tok=busy_tok)
+            self._active_login = attempt
+            return attempt
+
+    def _end_login_attempt(self, attempt: _LoginAttempt) -> None:
+        with self._login_lock:
+            if self._active_login is attempt:
+                self._active_login = None
+
+    def _is_attempt_stale(self, attempt: _LoginAttempt) -> bool:
+        with self._login_lock:
+            return attempt.cancelled or attempt.cancel_evt.is_set() or (self._active_login is not attempt)
+
+    def _make_attempt_log_cb(self, attempt: _LoginAttempt):
+        def _cb(text: str) -> None:
+            if self._is_attempt_stale(attempt):
+                return
+            msg = str(text)
+            if not msg.endswith("\n"):
+                msg += "\n"
+            self._raw_log(msg)
+
+        return _cb
+
+    def _resolve_login_bin_dir(self, raw_path: str) -> tuple[Path, bool]:
+        raw = str(raw_path or "").strip() or str(self._current_bin or "").strip()
+        if raw:
+            return backend.resolve_game_bin_dir(raw), True
+        return backend.EXE_DIR, False
+
+    def _emit_post_login_status(self, bin_dir: Path, has_path: bool) -> str:
+        if (bin_dir / backend.GAME_EXE_NAME).is_file():
+            status_dict, summary = self._inspect_and_record(bin_dir)
+            self._log(summary, "info")
+            self._emit("status", {"status": status_dict, "applyPreset": False})
+            return str(status_dict.get("session_region") or "")
+        ok_auth, region = backend.has_valid_stove_session()
+        st = backend.inspect_game_dir(bin_dir)
+        st.session_valid = bool(ok_auth)
+        st.session_region = str(region or "")
+        status_dict = _serialize_status(st)
+        if not has_path:
+            status_dict["bin_dir"] = ""
+        self._emit("status", {"status": status_dict, "applyPreset": False})
+        return str(region or "")
+
+    def cancel_login(self) -> dict[str, Any]:
+        """Cancel any active STOVE/Google login attempt and immediately unblock the UI."""
+        with self._login_lock:
+            attempt = self._active_login
+            self._login_seq += 1
+            self._active_login = None
+            if attempt is not None:
+                attempt.cancelled = True
+                busy_tok = attempt.busy_tok
+                cancel_evt = attempt.cancel_evt
+                cap_evt = attempt.captcha_done_evt
+                cap_child = attempt.captcha_child
+                attempt.captcha_done_evt = None
+                attempt.captcha_child = None
+            else:
+                busy_tok = 0
+                cancel_evt = None
+                cap_evt = None
+                cap_child = None
+
+        if cancel_evt is not None:
+            cancel_evt.set()
+        if cap_evt is not None:
+            cap_evt.set()
+        if cap_child is not None:
+            def _destroy_cap() -> None:
+                try:
+                    cap_child.destroy()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_destroy_cap, daemon=True).start()
+
+        was_active = attempt is not None
+        if was_active:
+            self._release_busy(busy_tok)
+            self._progress(0.0, "登录已取消")
+            self._log("已取消当前 STOVE 登录。", "warn")
+        return {"ok": True, "cancelled": was_active}
+
+    def restart_as_admin(self) -> dict[str, Any]:
+        """Prompt UAC and relaunch the toolkit as Administrator."""
+        if backend.is_running_as_admin():
+            return {"ok": True, "already_admin": True}
+        with self._busy_lock:
+            if self._is_busy:
+                return {"ok": False, "error": "当前有任务正在执行，请完成后再提权重启。"}
+        ok, err = backend.relaunch_as_admin()
+        if not ok:
+            self._log(err, "warn")
+            return {"ok": False, "error": err}
+        self.cancel_login()
+        self._log("已发起管理员权限重启，当前窗口即将关闭...", "step")
+        if self._window is not None:
+            def _close_later() -> None:
+                time.sleep(0.18)
+                try:
+                    self._window.destroy()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_close_later, daemon=True).start()
+        return {"ok": True}
 
     def _inspect_and_record(self, bin_dir: Path) -> tuple[dict[str, Any], str]:
         st = backend.inspect_game_dir(bin_dir)
@@ -393,12 +533,23 @@ class ToolkitAPI:
                 }
             )
 
+        is_admin = backend.is_running_as_admin()
+        if not is_admin:
+            logs.append(
+                {
+                    "ts": time.strftime("%H:%M:%S"),
+                    "level": "warn",
+                    "msg": "当前未以管理员身份运行，修改游戏目录或免 STOVE 启动可能因权限不足失败，建议点击顶栏提权重启。",
+                }
+            )
+
         self._start_update_check_once()
 
         return {
             "settings": self._settings,
             "status": status_dict,
             "logs": logs,
+            "is_admin": is_admin,
         }
 
     def refresh_status(self, raw_path: str) -> dict[str, Any]:
@@ -432,7 +583,8 @@ class ToolkitAPI:
         return {"ok": True, "status": status_dict}
 
     def auto_find_game_dir(self) -> dict[str, Any]:
-        if not self._acquire_busy():
+        busy_tok = self._acquire_busy()
+        if not busy_tok:
             return {"ok": False}
         self._progress(0.15, "正在检索 ChaosZeroNightmare 安装目录...")
         self._log("正在全盘快速检索 ChaosZeroNightmare 目录...", "step")
@@ -455,7 +607,7 @@ class ToolkitAPI:
                 self._log(f"自动扫描异常: {exc}", "error")
                 self._progress(0.0, "扫描失败")
             finally:
-                self._release_busy()
+                self._release_busy(busy_tok)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
@@ -465,7 +617,8 @@ class ToolkitAPI:
         bin_dir = self._require_valid_bin(saved.get("game_bin", ""))
         if not bin_dir:
             return {"ok": False}
-        if not self._acquire_busy():
+        busy_tok = self._acquire_busy()
+        if not busy_tok:
             return {"ok": False}
 
         self._progress(0.02, "准备安装补丁与繁转简模块...")
@@ -495,7 +648,7 @@ class ToolkitAPI:
                 self._progress(0.0, "操作中止")
                 self._modal("安装失败", str(exc), "error")
             finally:
-                self._release_busy()
+                self._release_busy(busy_tok)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
@@ -504,7 +657,8 @@ class ToolkitAPI:
         bin_dir = self._require_valid_bin(raw_path)
         if not bin_dir:
             return {"ok": False}
-        if not self._acquire_busy():
+        busy_tok = self._acquire_busy()
+        if not busy_tok:
             return {"ok": False}
 
         self._progress(0.1, "开始还原官方原版...")
@@ -526,12 +680,22 @@ class ToolkitAPI:
                 self._progress(0.0, "还原中止")
                 self._modal("还原失败", str(exc), "error")
             finally:
-                self._release_busy()
+                self._release_busy(busy_tok)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
 
     def direct_launch(self, preset: dict[str, Any]) -> dict[str, Any]:
+        ok_auth, _ = backend.has_valid_stove_session()
+        if not ok_auth:
+            self._log("未登录 STOVE 账号，已阻止启动游戏。", "warn")
+            self._modal(
+                "请先登录 STOVE 账号",
+                "未检测到有效的 STOVE 登录凭证。请先点击「登录 STOVE 账号」完成登录后，再启动游戏。",
+                "warn",
+            )
+            return {"ok": False, "error": "not_logged_in"}
+
         saved = self._persist_preset_settings(preset)
         bin_dir = self._require_valid_bin(saved.get("game_bin", ""))
         if not bin_dir:
@@ -542,19 +706,22 @@ class ToolkitAPI:
             self._modal("游戏已在运行", f"检测到游戏进程已在运行中 (PID {running[0][0]})。", "warn")
             return {"ok": False}
 
-        if not self._acquire_busy():
+        busy_tok = self._acquire_busy()
+        if not busy_tok:
             return {"ok": False}
 
         self._progress(0.20, "准备免 STOVE 启动环境...")
         self._log("开始免 STOVE 直接启动游戏（无需打开 STOVE 客户端）...", "step")
 
         def _worker() -> None:
-            old_out, old_err = sys.stdout, sys.stderr
-            sys.stdout = LogRedirector(self._raw_log)
-            sys.stderr = LogRedirector(self._raw_log)
             try:
                 self._progress(0.50, "正在执行免 STOVE 令牌刷新与 IPC 握手...")
-                rc = backend.launch_game_direct(bin_dir=bin_dir, force_login=False, auth_only=False)
+                rc = backend.launch_game_direct(
+                    bin_dir=bin_dir,
+                    force_login=False,
+                    auth_only=False,
+                    log_cb=self._make_raw_log_cb(),
+                )
                 if rc == 0:
                     self._progress(1.0, "游戏已成功启动并通过认证")
                     self._log("游戏已启动并完成 STOVE IPC 认证！局内按 F12 唤出悬浮球调节倍速与动画。", "ok")
@@ -570,24 +737,30 @@ class ToolkitAPI:
                 self._progress(0.0, "启动失败")
                 self._modal("启动失败", str(exc), "error")
             finally:
-                sys.stdout, sys.stderr = old_out, old_err
-                self._release_busy()
+                self._release_busy(busy_tok)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
 
-    def _open_stove_captcha_popup(self, captcha_url: str, timeout_sec: int = 180) -> tuple[str, str]:
+    def _open_stove_captcha_popup(
+        self,
+        attempt: _LoginAttempt,
+        captcha_url: str,
+        timeout_sec: int = 180,
+    ) -> tuple[str, str]:
         """Open STOVE's official slider/image captcha page inside a child Edge WebView2 window."""
+        if self._is_attempt_stale(attempt):
+            return "", "已取消安全验证"
+
         import webview
 
         result: dict[str, str] = {"token": "", "error": ""}
         done_evt = threading.Event()
         child_ref: list[Any] = []
 
-        def _close_child_async() -> None:
-            if not child_ref:
+        def _destroy_window_async(w: Any) -> None:
+            if w is None:
                 return
-            w = child_ref[0]
 
             def _do_destroy() -> None:
                 try:
@@ -596,6 +769,10 @@ class ToolkitAPI:
                     pass
 
             threading.Thread(target=_do_destroy, daemon=True).start()
+
+        def _close_child_async() -> None:
+            if child_ref:
+                _destroy_window_async(child_ref[0])
 
         class _CaptchaBridgeApi:
             def stove_captcha_cb(self, method: str = "", param: str = "") -> bool:
@@ -645,6 +822,10 @@ class ToolkitAPI:
             "background:#ffffff;color:#222;font-family:\"Microsoft YaHei UI\",sans-serif;font-size:14px;'>"
             "正在加载 STOVE 安全验证...</body></html>"
         )
+
+        if self._is_attempt_stale(attempt):
+            return "", "已取消安全验证"
+
         child = webview.create_window(
             title="STOVE 安全验证",
             html=loading_html,
@@ -655,11 +836,23 @@ class ToolkitAPI:
             js_api=_CaptchaBridgeApi(),
             **pos_kwargs,
         )
+
+        already_cancelled = False
+        with self._login_lock:
+            if attempt.cancelled or attempt.cancel_evt.is_set() or self._active_login is not attempt:
+                already_cancelled = True
+            else:
+                attempt.captcha_child = child
+                attempt.captcha_done_evt = done_evt
+        if already_cancelled:
+            _destroy_window_async(child)
+            return "", "已取消安全验证"
+
         child_ref.append(child)
         navigated = {"done": False}
 
         def _on_loaded() -> None:
-            if navigated["done"]:
+            if navigated["done"] or self._is_attempt_stale(attempt):
                 return
             navigated["done"] = True
             try:
@@ -694,9 +887,23 @@ class ToolkitAPI:
         child.events.loaded += _on_loaded
         child.events.closed += _on_closed
 
-        if not done_evt.wait(timeout_sec):
-            result["error"] = "安全验证超时，请重试"
-            _close_child_async()
+        try:
+            deadline = time.time() + timeout_sec
+            while not done_evt.wait(0.2):
+                if self._is_attempt_stale(attempt):
+                    result["error"] = "已取消安全验证"
+                    _close_child_async()
+                    break
+                if time.time() >= deadline:
+                    result["error"] = "安全验证超时，请重试"
+                    _close_child_async()
+                    break
+        finally:
+            with self._login_lock:
+                if attempt.captcha_child is child:
+                    attempt.captcha_child = None
+                if attempt.captcha_done_evt is done_evt:
+                    attempt.captcha_done_evt = None
 
         return result["token"], result["error"]
 
@@ -705,31 +912,43 @@ class ToolkitAPI:
         pwd = str(password or "")
         if not uid or not pwd:
             return {"ok": False, "error": "请输入 STOVE 账号与密码。"}
-        if not self._acquire_busy():
+        busy_tok = self._acquire_busy()
+        if not busy_tok:
             return {"ok": False, "error": "当前有任务正在执行，请稍候。"}
 
-        bin_dir = Path(str(raw_path or "").strip() or backend.EXE_DIR)
+        attempt = self._begin_login_attempt(busy_tok)
+        bin_dir, has_path = self._resolve_login_bin_dir(raw_path)
         self._progress(0.20, "正在使用 STOVE 账号密码登录...")
         self._log("正在通过 STOVE 官方协议校验账号密码...", "step")
 
         def _worker() -> None:
-            old_out, old_err = sys.stdout, sys.stderr
-            sys.stdout = LogRedirector(self._raw_log)
-            sys.stderr = LogRedirector(self._raw_log)
+            attempt_log_cb = self._make_attempt_log_cb(attempt)
             try:
                 captcha_token = ""
                 res: dict[str, Any] = {}
-                for attempt in range(3):
-                    res = backend.stove_password_login(uid, pwd, captcha_token=captcha_token)
+                for retry_idx in range(3):
+                    if self._is_attempt_stale(attempt):
+                        return
+                    res = backend.stove_password_login(
+                        uid,
+                        pwd,
+                        captcha_token=captcha_token,
+                        cancel_event=attempt.cancel_evt,
+                        log_cb=attempt_log_cb,
+                    )
+                    if self._is_attempt_stale(attempt):
+                        return
                     if res.get("status") != "captcha_required":
                         break
-                    if attempt >= 2:
+                    if retry_idx >= 2:
                         res = {"status": "error", "message": "安全验证未能通过，请稍后重试。"}
                         break
                     captcha_url = str(res.get("captcha_url") or "")
                     self._progress(0.45, "请在弹出窗口完成 STOVE 安全验证...")
                     self._log("STOVE 要求完成滑块/图形安全验证，已打开验证窗口...", "step")
-                    token, cap_err = self._open_stove_captcha_popup(captcha_url)
+                    token, cap_err = self._open_stove_captcha_popup(attempt, captcha_url)
+                    if self._is_attempt_stale(attempt):
+                        return
                     if not token:
                         self._log(cap_err or "已取消安全验证。", "warn")
                         self._progress(0.0, "登录已取消")
@@ -742,16 +961,15 @@ class ToolkitAPI:
                     self._progress(0.75, "安全验证通过，正在换取 STOVE 会话...")
                     self._log("安全验证通过，正在提交登录并获取游戏令牌...", "info")
 
+                if self._is_attempt_stale(attempt):
+                    return
                 st_val = str(res.get("status") or "error")
                 if st_val == "ok":
                     self._progress(1.0, "STOVE 登录凭证已更新")
                     self._log("STOVE 账号凭证已保存，后续可直接免 STOVE 启动。", "ok")
                     self._toast("STOVE 登录成功", "ok")
-                    if (bin_dir / backend.GAME_EXE_NAME).is_file():
-                        status_dict, summary = self._inspect_and_record(bin_dir)
-                        self._log(summary, "info")
-                        self._emit("status", {"status": status_dict, "applyPreset": False})
-                    self._emit("stove_login_result", {"status": "ok", "method": "stove"})
+                    region = self._emit_post_login_status(bin_dir, has_path)
+                    self._emit("stove_login_result", {"status": "ok", "method": "stove", "region": region})
                 elif st_val == "otp_required":
                     self._progress(0.60, "等待输入 STOVE 二步验证码 (OTP)...")
                     self._log("该账号已开启 STOVE 二步验证，请输入验证码后继续。", "warn")
@@ -773,12 +991,13 @@ class ToolkitAPI:
                     self._progress(0.0, "登录失败")
                     self._emit("stove_login_result", {"status": "error", "method": "stove", "message": msg})
             except Exception as exc:
-                self._log(f"STOVE 登录异常: {exc}", "error")
-                self._progress(0.0, "登录失败")
-                self._emit("stove_login_result", {"status": "error", "method": "stove", "message": str(exc)})
+                if not self._is_attempt_stale(attempt):
+                    self._log(f"STOVE 登录异常: {exc}", "error")
+                    self._progress(0.0, "登录失败")
+                    self._emit("stove_login_result", {"status": "error", "method": "stove", "message": str(exc)})
             finally:
-                sys.stdout, sys.stderr = old_out, old_err
-                self._release_busy()
+                self._end_login_attempt(attempt)
+                self._release_busy(busy_tok)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
@@ -791,77 +1010,85 @@ class ToolkitAPI:
         otp_code: str = "",
         raw_path: str = "",
     ) -> dict[str, Any]:
-        if not self._acquire_busy():
+        busy_tok = self._acquire_busy()
+        if not busy_tok:
             return {"ok": False, "error": "当前有任务正在执行，请稍候。"}
 
-        bin_dir = Path(str(raw_path or "").strip() or backend.EXE_DIR)
+        attempt = self._begin_login_attempt(busy_tok)
+        bin_dir, has_path = self._resolve_login_bin_dir(raw_path)
         self._progress(0.75, "正在校验 STOVE 二步验证码...")
         self._log("正在提交 STOVE 二步验证并换取会话令牌...", "step")
 
         def _worker() -> None:
-            old_out, old_err = sys.stdout, sys.stderr
-            sys.stdout = LogRedirector(self._raw_log)
-            sys.stderr = LogRedirector(self._raw_log)
+            attempt_log_cb = self._make_attempt_log_cb(attempt)
             try:
                 res = backend.stove_otp_login(
                     authorization_code=authorization_code,
                     otp_session=otp_session,
                     verify_type=verify_type,
                     otp_code=otp_code,
+                    cancel_event=attempt.cancel_evt,
+                    log_cb=attempt_log_cb,
                 )
+                if self._is_attempt_stale(attempt):
+                    return
                 if res.get("status") == "ok":
                     self._progress(1.0, "STOVE 登录凭证已更新")
                     self._log("STOVE 二步验证通过，账号凭证已保存。", "ok")
                     self._toast("STOVE 登录成功", "ok")
-                    if (bin_dir / backend.GAME_EXE_NAME).is_file():
-                        status_dict, summary = self._inspect_and_record(bin_dir)
-                        self._log(summary, "info")
-                        self._emit("status", {"status": status_dict, "applyPreset": False})
-                    self._emit("stove_login_result", {"status": "ok", "method": "stove"})
+                    region = self._emit_post_login_status(bin_dir, has_path)
+                    self._emit("stove_login_result", {"status": "ok", "method": "stove", "region": region})
                 else:
                     msg = str(res.get("message") or "二步验证失败")
                     self._log(msg, "error")
                     self._progress(0.0, "验证失败")
                     self._emit("stove_login_result", {"status": "error", "method": "otp", "message": msg})
             except Exception as exc:
-                self._log(f"二步验证异常: {exc}", "error")
-                self._progress(0.0, "验证失败")
-                self._emit("stove_login_result", {"status": "error", "method": "otp", "message": str(exc)})
+                if not self._is_attempt_stale(attempt):
+                    self._log(f"二步验证异常: {exc}", "error")
+                    self._progress(0.0, "验证失败")
+                    self._emit("stove_login_result", {"status": "error", "method": "otp", "message": str(exc)})
             finally:
-                sys.stdout, sys.stderr = old_out, old_err
-                self._release_busy()
+                self._end_login_attempt(attempt)
+                self._release_busy(busy_tok)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
 
     def relogin_stove(self, raw_path: str = "") -> dict[str, Any]:
-        if not self._acquire_busy():
+        busy_tok = self._acquire_busy()
+        if not busy_tok:
             return {"ok": False}
-        bin_dir = Path(str(raw_path or "").strip() or backend.EXE_DIR)
+        attempt = self._begin_login_attempt(busy_tok)
+        bin_dir, has_path = self._resolve_login_bin_dir(raw_path)
         self._progress(0.25, "正在打开浏览器进行 Google / STOVE 授权...")
         self._log("正在拉起默认浏览器进行 Google OAuth 授权，请在网页完成登录...", "step")
 
         def _worker() -> None:
-            old_out, old_err = sys.stdout, sys.stderr
-            sys.stdout = LogRedirector(self._raw_log)
-            sys.stderr = LogRedirector(self._raw_log)
+            attempt_log_cb = self._make_attempt_log_cb(attempt)
             try:
-                backend.launch_game_direct(bin_dir=bin_dir, force_login=True, auth_only=True)
+                backend.launch_game_direct(
+                    bin_dir=bin_dir,
+                    force_login=True,
+                    auth_only=True,
+                    cancel_event=attempt.cancel_evt,
+                    log_cb=attempt_log_cb,
+                )
+                if self._is_attempt_stale(attempt):
+                    return
                 self._progress(1.0, "STOVE 登录凭证已更新")
                 self._log("STOVE 账号凭证已保存，后续可直接免 STOVE 启动。", "ok")
                 self._toast("STOVE 凭证已更新", "ok")
-                if (bin_dir / backend.GAME_EXE_NAME).is_file():
-                    status_dict, summary = self._inspect_and_record(bin_dir)
-                    self._log(summary, "info")
-                    self._emit("status", {"status": status_dict, "applyPreset": False})
-                self._emit("stove_login_result", {"status": "ok", "method": "google"})
+                region = self._emit_post_login_status(bin_dir, has_path)
+                self._emit("stove_login_result", {"status": "ok", "method": "google", "region": region})
             except Exception as exc:
-                self._log(f"登录取消或失败: {exc}", "error")
-                self._progress(0.0, "登录未完成")
-                self._emit("stove_login_result", {"status": "error", "method": "google", "message": str(exc)})
+                if not self._is_attempt_stale(attempt):
+                    self._log(f"登录取消或失败: {exc}", "error")
+                    self._progress(0.0, "登录未完成")
+                    self._emit("stove_login_result", {"status": "error", "method": "google", "message": str(exc)})
             finally:
-                sys.stdout, sys.stderr = old_out, old_err
-                self._release_busy()
+                self._end_login_attempt(attempt)
+                self._release_busy(busy_tok)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
@@ -879,9 +1106,10 @@ def run_self_test() -> int:
     exe_txt = "已安装" if (st.get("exe_patched") and st.get("speedmod_js_exists")) else ("原版" if st.get("exe_exists") else "未找到")
     zht_txt = f"就绪({st.get('zht_chunks_count', 0)}卷)" if st.get("zht_chunks_count", 0) > 0 else "未检出"
     auth_txt = f"有效({st.get('session_region', '')})" if st.get("session_valid") else "未登录"
+    admin_txt = "管理员" if init_res.get("is_admin") else "普通权限"
     print(
         f"[SELF_TEST_OK] web={web_dir.name} | bin={st.get('bin_dir', '')} | "
-        f"exe={exe_txt} | zht={zht_txt} | auth={auth_txt}",
+        f"exe={exe_txt} | zht={zht_txt} | auth={auth_txt} | role={admin_txt}",
         flush=True,
     )
     return 0
@@ -913,6 +1141,7 @@ def main() -> None:
     )
     api.attach_window(window)
     window.events.shown += lambda: _configure_frameless_win32(window)
+    window.events.closing += api.on_window_closing
 
     start_kwargs: dict[str, Any] = {
         "gui": "edgechromium",
