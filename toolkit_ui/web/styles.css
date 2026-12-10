@@ -1235,6 +1235,152 @@ input:disabled {
   line-height: 1.55;
 }
 
+.modal-login {
+  max-width: 440px;
+}
+
+.login-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.login-head .modal-title {
+  margin: 0;
+}
+
+.login-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 16px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-ctrl);
+}
+
+.login-tab {
+  height: 34px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  transition: background-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+}
+
+.login-tab:hover {
+  color: var(--text-primary);
+}
+
+.login-tab.is-active {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.login-pane[hidden] {
+  display: none;
+}
+
+.login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.login-field label {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.login-field input {
+  height: 38px;
+  padding: 0 12px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-ctrl);
+  color: var(--text-primary);
+  font-size: var(--text-body);
+  outline: none;
+  transition: border-color var(--t-fast) var(--ease-out);
+}
+
+.login-field input:focus {
+  border-color: var(--accent-track);
+}
+
+.login-otp-box {
+  margin: 12px 0;
+  padding: 12px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--status-warn);
+  border-radius: var(--radius-ctrl);
+}
+
+.login-otp-box[hidden] {
+  display: none;
+}
+
+.login-otp-hint {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--status-warn);
+  line-height: 1.5;
+}
+
+.login-feedback {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--status-info);
+  border-radius: var(--radius-ctrl);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.login-feedback[hidden] {
+  display: none;
+}
+
+.login-feedback[data-tone="err"] {
+  border-left-color: var(--status-err);
+  color: var(--status-err);
+}
+
+.login-feedback[data-tone="warn"] {
+  border-left-color: var(--status-warn);
+  color: var(--status-warn);
+}
+
+.login-feedback[data-tone="ok"] {
+  border-left-color: var(--status-ok);
+  color: var(--status-ok);
+}
+
+.login-note,
+.login-google-desc {
+  margin: 0 0 18px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.login-google-desc {
+  font-size: var(--text-body);
+  color: var(--text-secondary);
+}
+
 /* ── Non-Blocking Toast ───────────────────────────────────────────────── */
 
 .toast {

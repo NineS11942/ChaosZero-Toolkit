@@ -557,3 +557,35 @@ def launch_game_direct(
         pipe_timeout=35,
         wait_after=0.0,
     )
+
+
+def stove_password_login(
+    user_id: str,
+    password: str,
+    captcha_token: str = "",
+) -> dict:
+    import direct_launch as dl
+
+    return dl.stove_password_signin(
+        session_path=str(get_session_path()),
+        user_id=user_id,
+        password=password,
+        captcha_token=captcha_token,
+    )
+
+
+def stove_otp_login(
+    authorization_code: str,
+    otp_session: str,
+    verify_type: str = "OTP",
+    otp_code: str = "",
+) -> dict:
+    import direct_launch as dl
+
+    return dl.stove_otp_verify_and_finish(
+        session_path=str(get_session_path()),
+        authorization_code=authorization_code,
+        otp_session=otp_session,
+        verify_type=verify_type,
+        otp_code=otp_code,
+    )

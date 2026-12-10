@@ -25,8 +25,11 @@
     preset: { ...DEFAULT_PRESET },
     isBusy: false,
     isPatched: false,
+    sessionValid: false,
     previewMode: false,
     updateUrl: REPO_URL + "/releases/latest",
+    autoLaunchAfterLogin: false,
+    otpChallenge: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -77,6 +80,23 @@
     donateBackdrop: $("donateBackdrop"),
     btnDonateRepo: $("btnDonateRepo"),
     btnDonateClose: $("btnDonateClose"),
+    loginBackdrop: $("loginBackdrop"),
+    btnLoginClose: $("btnLoginClose"),
+    tabLoginStove: $("tabLoginStove"),
+    tabLoginGoogle: $("tabLoginGoogle"),
+    paneLoginStove: $("paneLoginStove"),
+    paneLoginGoogle: $("paneLoginGoogle"),
+    inputStoveId: $("inputStoveId"),
+    inputStovePwd: $("inputStovePwd"),
+    loginOtpBox: $("loginOtpBox"),
+    inputStoveOtp: $("inputStoveOtp"),
+    loginOtpHint: $("loginOtpHint"),
+    loginFeedback: $("loginFeedback"),
+    loginGoogleFeedback: $("loginGoogleFeedback"),
+    btnLoginCancel: $("btnLoginCancel"),
+    btnLoginSubmit: $("btnLoginSubmit"),
+    btnLoginGoogleCancel: $("btnLoginGoogleCancel"),
+    btnLoginGoogle: $("btnLoginGoogle"),
     toast: $("toast"),
   };
 
@@ -184,8 +204,8 @@
       );
     } else if (!st.session_valid) {
       setDeckSummary(
-        "补丁就绪，待授权登录",
-        "加速与繁转简模块已就绪，首次免 STOVE 启动将打开浏览器完成一次性授权。",
+        "补丁就绪，待登录 STOVE",
+        "支持 STOVE 账密登录或 Google 浏览器授权，首次登录后即可免客户端直接启动。",
         "info"
       );
     } else {
@@ -240,10 +260,11 @@
       setTelemetry(el.stZhtVal, el.stZhtSub, "待热更下载", "首次进游戏后生成", "warn");
     }
 
+    state.sessionValid = Boolean(st.session_valid);
     if (st.session_valid) {
       setTelemetry(el.stAuthVal, el.stAuthSub, "凭证有效", `区域 ${st.session_region || "GL"}`, "ok");
     } else {
-      setTelemetry(el.stAuthVal, el.stAuthSub, "未登录", "首次启动需网页授权", "info");
+      setTelemetry(el.stAuthVal, el.stAuthSub, "未登录", "支持 STOVE 账密 / Google", "info");
     }
 
     updateDeckAndActions(st, fullyPatched, pids);
@@ -330,8 +351,77 @@
     }
   }
 
+  function setLoginFeedback(targetEl, msg, tone = "info") {
+    if (!msg) {
+      targetEl.hidden = true;
+      targetEl.textContent = "";
+      return;
+    }
+    targetEl.textContent = msg;
+    targetEl.dataset.tone = tone;
+    targetEl.hidden = false;
+  }
+
+  function setLoginSubmitting(submitting) {
+    el.inputStoveId.disabled = submitting;
+    el.inputStovePwd.disabled = submitting;
+    el.inputStoveOtp.disabled = submitting;
+    el.btnLoginSubmit.disabled = submitting;
+    el.btnLoginGoogle.disabled = submitting;
+    if (submitting) {
+      el.btnLoginSubmit.textContent = state.otpChallenge ? "正在校验验证码..." : "正在登录...";
+      el.btnLoginGoogle.textContent = "等待浏览器授权...";
+    } else {
+      el.btnLoginSubmit.textContent = state.otpChallenge ? "验证并完成登录" : "登录并保存凭证";
+      el.btnLoginGoogle.textContent = "打开浏览器进行 Google 登录";
+    }
+  }
+
+  function switchLoginTab(mode) {
+    const isStove = mode !== "google";
+    el.tabLoginStove.classList.toggle("is-active", isStove);
+    el.tabLoginStove.setAttribute("aria-selected", String(isStove));
+    el.tabLoginGoogle.classList.toggle("is-active", !isStove);
+    el.tabLoginGoogle.setAttribute("aria-selected", String(!isStove));
+    el.paneLoginStove.hidden = !isStove;
+    el.paneLoginGoogle.hidden = isStove;
+    if (isStove) {
+      (state.otpChallenge ? el.inputStoveOtp : el.inputStoveId).focus();
+    }
+  }
+
+  function closeLoginModal() {
+    el.loginBackdrop.hidden = true;
+    state.autoLaunchAfterLogin = false;
+    state.otpChallenge = null;
+    el.loginOtpBox.hidden = true;
+    el.inputStoveOtp.value = "";
+    setLoginFeedback(el.loginFeedback, "");
+    setLoginFeedback(el.loginGoogleFeedback, "");
+    setLoginSubmitting(false);
+    if (activeModalClose === closeLoginModal) {
+      activeModalClose = null;
+    }
+  }
+
+  function openLoginModal(autoLaunch = false) {
+    closeModal();
+    closeDonateModal();
+    state.autoLaunchAfterLogin = Boolean(autoLaunch);
+    state.otpChallenge = null;
+    el.loginOtpBox.hidden = true;
+    el.inputStoveOtp.value = "";
+    setLoginFeedback(el.loginFeedback, "");
+    setLoginFeedback(el.loginGoogleFeedback, "");
+    setLoginSubmitting(false);
+    el.loginBackdrop.hidden = false;
+    activeModalClose = closeLoginModal;
+    switchLoginTab("stove");
+  }
+
   function openDonateModal() {
     closeModal();
+    closeLoginModal();
     el.donateBackdrop.hidden = false;
     activeModalClose = closeDonateModal;
     el.btnDonateClose.focus();
@@ -420,6 +510,9 @@
           );
         }
         break;
+      case "stove_login_result":
+        handleStoveLoginResult(data);
+        break;
       default:
         break;
     }
@@ -482,8 +575,27 @@
       }
     });
 
+    el.loginBackdrop.addEventListener("click", (ev) => {
+      if (ev.target === el.loginBackdrop && !state.isBusy) {
+        closeLoginModal();
+      }
+    });
+    el.btnLoginClose.addEventListener("click", () => {
+      if (!state.isBusy) closeLoginModal();
+    });
+    el.btnLoginCancel.addEventListener("click", () => {
+      if (!state.isBusy) closeLoginModal();
+    });
+    el.btnLoginGoogleCancel.addEventListener("click", () => {
+      if (!state.isBusy) closeLoginModal();
+    });
+    el.tabLoginStove.addEventListener("click", () => switchLoginTab("stove"));
+    el.tabLoginGoogle.addEventListener("click", () => switchLoginTab("google"));
+    el.paneLoginStove.addEventListener("submit", onSubmitStovePassword);
+    el.btnLoginGoogle.addEventListener("click", onTriggerGoogleLogin);
+
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && activeModalClose) {
+      if (ev.key === "Escape" && activeModalClose && !state.isBusy) {
         activeModalClose();
       }
     });
@@ -552,8 +664,54 @@
     await api().install_patch(preset);
   }
 
+  function handleStoveLoginResult(data) {
+    const st = String(data.status || "");
+    const shouldLaunch = state.autoLaunchAfterLogin;
+    if (st === "ok") {
+      state.sessionValid = true;
+      el.inputStovePwd.value = "";
+      closeLoginModal();
+      if (shouldLaunch && hasBackend()) {
+        setTimeout(() => {
+          api().direct_launch(collectPreset());
+        }, 120);
+      }
+      return;
+    }
+
+    setLoginSubmitting(false);
+    if (st === "otp_required") {
+      state.otpChallenge = {
+        authorization_code: data.authorization_code || "",
+        session: data.session || "",
+        verify_type: data.verify_type || "OTP",
+      };
+      el.loginOtpBox.hidden = false;
+      const hint = data.verify_code
+        ? `请在 STOVE App 确认数字 ${data.verify_code}，或输入 6 位动态验证码后点击确认。`
+        : "该账号已开启二步验证，请输入 6 位动态验证码后点击确认。";
+      el.loginOtpHint.textContent = hint;
+      el.btnLoginSubmit.textContent = "验证并完成登录";
+      setLoginFeedback(el.loginFeedback, data.message || "需要二步验证", "warn");
+      el.inputStoveOtp.focus();
+      return;
+    }
+
+    const msg = data.message || "登录未完成，请重试。";
+    const tone = st === "cancelled" ? "warn" : "err";
+    if (data.method === "google") {
+      setLoginFeedback(el.loginGoogleFeedback, msg, tone);
+    } else {
+      setLoginFeedback(el.loginFeedback, msg, tone);
+    }
+  }
+
   async function onDirectLaunch() {
     if (state.isBusy) return;
+    if (!state.sessionValid) {
+      openLoginModal(true);
+      return;
+    }
     const preset = collectPreset();
     if (!hasBackend()) {
       setProgress(1.0, "预览模式：模拟免 STOVE 启动完成");
@@ -564,13 +722,76 @@
     await api().direct_launch(preset);
   }
 
-  async function onReloginStove() {
+  function onReloginStove() {
     if (state.isBusy) return;
-    if (!hasBackend()) {
-      appendLog(nowTs(), "step", "预览模式：拉起浏览器进行 STOVE 账号授权。");
+    openLoginModal(false);
+  }
+
+  async function onSubmitStovePassword(ev) {
+    ev.preventDefault();
+    if (state.isBusy) return;
+
+    if (state.otpChallenge) {
+      const otpCode = el.inputStoveOtp.value.trim();
+      setLoginFeedback(el.loginFeedback, "正在校验二步验证码...", "info");
+      setLoginSubmitting(true);
+      if (!hasBackend()) {
+        setTimeout(() => handleStoveLoginResult({ status: "ok", method: "stove" }), 400);
+        return;
+      }
+      const res = await api().verify_stove_otp(
+        state.otpChallenge.authorization_code,
+        state.otpChallenge.session,
+        state.otpChallenge.verify_type,
+        otpCode,
+        el.inputGameBin.value.trim()
+      );
+      if (res && res.ok === false) {
+        setLoginSubmitting(false);
+        setLoginFeedback(el.loginFeedback, res.error || "校验失败", "err");
+      }
       return;
     }
-    await api().relogin_stove(el.inputGameBin.value.trim());
+
+    const uid = el.inputStoveId.value.trim();
+    const pwd = el.inputStovePwd.value;
+    if (!uid || !pwd) {
+      setLoginFeedback(el.loginFeedback, "请填写 STOVE 账号与密码。", "warn");
+      (!uid ? el.inputStoveId : el.inputStovePwd).focus();
+      return;
+    }
+
+    setLoginFeedback(el.loginFeedback, "正在校验账号，如触发风控将自动弹出 STOVE 安全验证窗口...", "info");
+    setLoginSubmitting(true);
+    if (!hasBackend()) {
+      setTimeout(() => {
+        appendLog(nowTs(), "ok", "预览模式：模拟 STOVE 账密登录完成。");
+        handleStoveLoginResult({ status: "ok", method: "stove" });
+      }, 400);
+      return;
+    }
+
+    const res = await api().login_stove_password(uid, pwd, el.inputGameBin.value.trim());
+    if (res && res.ok === false) {
+      setLoginSubmitting(false);
+      setLoginFeedback(el.loginFeedback, res.error || "提交失败", "err");
+    }
+  }
+
+  async function onTriggerGoogleLogin() {
+    if (state.isBusy) return;
+    setLoginFeedback(el.loginGoogleFeedback, "正在打开系统默认浏览器，请在网页中完成 Google 登录...", "info");
+    setLoginSubmitting(true);
+    if (!hasBackend()) {
+      appendLog(nowTs(), "step", "预览模式：拉起浏览器进行 Google 授权。");
+      setTimeout(() => handleStoveLoginResult({ status: "ok", method: "google" }), 400);
+      return;
+    }
+    const res = await api().relogin_stove(el.inputGameBin.value.trim());
+    if (res && res.ok === false) {
+      setLoginSubmitting(false);
+      setLoginFeedback(el.loginGoogleFeedback, "当前有任务正在执行，请稍候。", "warn");
+    }
   }
 
   function onRestoreVanilla() {

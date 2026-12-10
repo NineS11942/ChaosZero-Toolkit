@@ -36,7 +36,7 @@
             <circle cx="6" cy="8" r="3"/>
             <path d="M9 8h5.5M12.5 8v2.2"/>
           </svg>
-          <span>重新登录 STOVE</span>
+          <span>STOVE 登录</span>
         </button>
         <button type="button" class="btn-outline" id="btnRefresh" data-lockable>
           <svg class="icon-refresh" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -281,6 +281,67 @@
       <div class="modal-actions">
         <button type="button" class="btn-outline" id="btnDonateRepo">访问 GitHub 官方仓库</button>
         <button type="button" class="btn-primary" id="btnDonateClose">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- STOVE Account (ID/Password + OTP) & Google OAuth Login Modal -->
+  <div class="modal-backdrop" id="loginBackdrop" hidden>
+    <div class="modal-dialog modal-login" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+      <div class="login-head">
+        <h2 class="modal-title" id="loginModalTitle">STOVE 账号登录</h2>
+        <button type="button" class="btn-text" id="btnLoginClose" aria-label="关闭">关闭</button>
+      </div>
+
+      <div class="login-tabs" role="tablist" aria-label="登录方式">
+        <button type="button" class="login-tab is-active" id="tabLoginStove" role="tab" aria-selected="true">
+          STOVE 账密登录
+        </button>
+        <button type="button" class="login-tab" id="tabLoginGoogle" role="tab" aria-selected="false">
+          Google 浏览器登录
+        </button>
+      </div>
+
+      <form class="login-pane" id="paneLoginStove" autocomplete="on">
+        <div class="login-field">
+          <label for="inputStoveId">STOVE 账号 / 邮箱</label>
+          <input id="inputStoveId" type="text" placeholder="输入 STOVE 邮箱或账号" autocomplete="username" spellcheck="false">
+        </div>
+
+        <div class="login-field">
+          <label for="inputStovePwd">登录密码</label>
+          <input id="inputStovePwd" type="password" placeholder="输入 STOVE 登录密码" autocomplete="current-password">
+        </div>
+
+        <div class="login-otp-box" id="loginOtpBox" hidden>
+          <div class="login-field">
+            <label for="inputStoveOtp">二步验证码 (OTP)</label>
+            <input id="inputStoveOtp" type="text" inputmode="numeric" maxlength="10" placeholder="输入 6 位动态验证码（App 推送确认可留空）" autocomplete="one-time-code">
+          </div>
+          <p class="login-otp-hint" id="loginOtpHint">请在 STOVE 验证器查看验证码后点击确认。</p>
+        </div>
+
+        <p class="login-feedback" id="loginFeedback" hidden></p>
+
+        <p class="login-note">
+          密码经 STOVE 原生协议加密直传官方接口，触发风控时会自动弹出安全验证窗口；本地仅保存刷新令牌。
+        </p>
+
+        <div class="modal-actions">
+          <button type="button" class="btn-outline" id="btnLoginCancel">取消</button>
+          <button type="submit" class="btn-primary" id="btnLoginSubmit">登录并保存凭证</button>
+        </div>
+      </form>
+
+      <div class="login-pane" id="paneLoginGoogle" hidden>
+        <p class="login-google-desc">
+          将打开系统默认浏览器完成 Google 账号授权，授权完成后自动获取并缓存 STOVE 登录凭证。
+        </p>
+        <p class="login-feedback" id="loginGoogleFeedback" hidden></p>
+        <div class="modal-actions">
+          <button type="button" class="btn-outline" id="btnLoginGoogleCancel">取消</button>
+          <button type="button" class="btn-primary" id="btnLoginGoogle">打开浏览器进行 Google 登录</button>
+        </div>
       </div>
     </div>
   </div>

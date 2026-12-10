@@ -576,12 +576,270 @@ class ToolkitAPI:
         threading.Thread(target=_worker, daemon=True).start()
         return {"ok": True}
 
+    def _open_stove_captcha_popup(self, captcha_url: str, timeout_sec: int = 180) -> tuple[str, str]:
+        """Open STOVE's official slider/image captcha page inside a child Edge WebView2 window."""
+        import webview
+
+        result: dict[str, str] = {"token": "", "error": ""}
+        done_evt = threading.Event()
+        child_ref: list[Any] = []
+
+        def _close_child_async() -> None:
+            if not child_ref:
+                return
+            w = child_ref[0]
+
+            def _do_destroy() -> None:
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_do_destroy, daemon=True).start()
+
+        class _CaptchaBridgeApi:
+            def stove_captcha_cb(self, method: str = "", param: str = "") -> bool:
+                m = str(method or "").strip()
+                if m == "captchaValidated" and param:
+                    result["token"] = str(param)
+                    done_evt.set()
+                    _close_child_async()
+                elif m == "closeWebview":
+                    if not result["token"]:
+                        result["error"] = "已取消安全验证"
+                    done_evt.set()
+                    _close_child_async()
+                elif m == "captchaError":
+                    if not result["token"]:
+                        result["error"] = "STOVE 安全验证加载失败，请重试"
+                    done_evt.set()
+                    _close_child_async()
+                return True
+
+        bridge_js = (
+            "window._StoveJSBridge = {"
+            "  invoke: function(method, param, cbId) {"
+            "    try {"
+            "      if (window.pywebview && window.pywebview.api && window.pywebview.api.stove_captcha_cb) {"
+            "        window.pywebview.api.stove_captcha_cb(String(method || ''), param == null ? '' : String(param));"
+            "      }"
+            "    } catch (e) {}"
+            "  }"
+            "};"
+        )
+
+        win_w, win_h = 430, 540
+        pos_kwargs: dict[str, Any] = {}
+        try:
+            if self._window is not None:
+                cx = max(40, int(self._window.x) + max(0, (int(self._window.width) - win_w) // 2))
+                cy = max(40, int(self._window.y) + max(0, (int(self._window.height) - win_h) // 2))
+                pos_kwargs["x"] = cx
+                pos_kwargs["y"] = cy
+        except Exception:
+            pass
+
+        loading_html = (
+            "<!doctype html><html><head><meta charset='utf-8'></head>"
+            "<body style='margin:0;height:100vh;display:flex;align-items:center;justify-content:center;"
+            "background:#ffffff;color:#222;font-family:\"Microsoft YaHei UI\",sans-serif;font-size:14px;'>"
+            "正在加载 STOVE 安全验证...</body></html>"
+        )
+        child = webview.create_window(
+            title="STOVE 安全验证",
+            html=loading_html,
+            width=win_w,
+            height=win_h,
+            resizable=False,
+            on_top=True,
+            js_api=_CaptchaBridgeApi(),
+            **pos_kwargs,
+        )
+        child_ref.append(child)
+        navigated = {"done": False}
+
+        def _on_loaded() -> None:
+            if navigated["done"]:
+                return
+            navigated["done"] = True
+            try:
+                from System import Action
+
+                form = child.native
+                bv = form.browser.webview
+
+                def _setup() -> None:
+                    try:
+                        core = bv.CoreWebView2
+                        if core is not None:
+                            core.AddScriptToExecuteOnDocumentCreatedAsync(bridge_js)
+                            core.Navigate(captcha_url)
+                    except Exception as exc:
+                        result["error"] = f"安全验证窗口初始化失败: {exc}"
+                        done_evt.set()
+
+                if form.InvokeRequired:
+                    form.Invoke(Action(_setup))
+                else:
+                    _setup()
+            except Exception as exc:
+                result["error"] = f"安全验证窗口初始化失败: {exc}"
+                done_evt.set()
+
+        def _on_closed() -> None:
+            if not result["token"] and not result["error"]:
+                result["error"] = "已关闭安全验证窗口"
+            done_evt.set()
+
+        child.events.loaded += _on_loaded
+        child.events.closed += _on_closed
+
+        if not done_evt.wait(timeout_sec):
+            result["error"] = "安全验证超时，请重试"
+            _close_child_async()
+
+        return result["token"], result["error"]
+
+    def login_stove_password(self, user_id: str = "", password: str = "", raw_path: str = "") -> dict[str, Any]:
+        uid = str(user_id or "").strip()
+        pwd = str(password or "")
+        if not uid or not pwd:
+            return {"ok": False, "error": "请输入 STOVE 账号与密码。"}
+        if not self._acquire_busy():
+            return {"ok": False, "error": "当前有任务正在执行，请稍候。"}
+
+        bin_dir = Path(str(raw_path or "").strip() or backend.EXE_DIR)
+        self._progress(0.20, "正在使用 STOVE 账号密码登录...")
+        self._log("正在通过 STOVE 官方协议校验账号密码...", "step")
+
+        def _worker() -> None:
+            old_out, old_err = sys.stdout, sys.stderr
+            sys.stdout = LogRedirector(self._raw_log)
+            sys.stderr = LogRedirector(self._raw_log)
+            try:
+                captcha_token = ""
+                res: dict[str, Any] = {}
+                for attempt in range(3):
+                    res = backend.stove_password_login(uid, pwd, captcha_token=captcha_token)
+                    if res.get("status") != "captcha_required":
+                        break
+                    if attempt >= 2:
+                        res = {"status": "error", "message": "安全验证未能通过，请稍后重试。"}
+                        break
+                    captcha_url = str(res.get("captcha_url") or "")
+                    self._progress(0.45, "请在弹出窗口完成 STOVE 安全验证...")
+                    self._log("STOVE 要求完成滑块/图形安全验证，已打开验证窗口...", "step")
+                    token, cap_err = self._open_stove_captcha_popup(captcha_url)
+                    if not token:
+                        self._log(cap_err or "已取消安全验证。", "warn")
+                        self._progress(0.0, "登录已取消")
+                        self._emit(
+                            "stove_login_result",
+                            {"status": "cancelled", "method": "stove", "message": cap_err or "已取消安全验证"},
+                        )
+                        return
+                    captcha_token = token
+                    self._progress(0.75, "安全验证通过，正在换取 STOVE 会话...")
+                    self._log("安全验证通过，正在提交登录并获取游戏令牌...", "info")
+
+                st_val = str(res.get("status") or "error")
+                if st_val == "ok":
+                    self._progress(1.0, "STOVE 登录凭证已更新")
+                    self._log("STOVE 账号凭证已保存，后续可直接免 STOVE 启动。", "ok")
+                    self._toast("STOVE 登录成功", "ok")
+                    if (bin_dir / backend.GAME_EXE_NAME).is_file():
+                        status_dict, summary = self._inspect_and_record(bin_dir)
+                        self._log(summary, "info")
+                        self._emit("status", {"status": status_dict, "applyPreset": False})
+                    self._emit("stove_login_result", {"status": "ok", "method": "stove"})
+                elif st_val == "otp_required":
+                    self._progress(0.60, "等待输入 STOVE 二步验证码 (OTP)...")
+                    self._log("该账号已开启 STOVE 二步验证，请输入验证码后继续。", "warn")
+                    self._emit(
+                        "stove_login_result",
+                        {
+                            "status": "otp_required",
+                            "method": "stove",
+                            "message": str(res.get("message") or "请完成 STOVE 二步验证"),
+                            "authorization_code": str(res.get("authorization_code") or ""),
+                            "session": str(res.get("session") or ""),
+                            "verify_type": str(res.get("verify_type") or "OTP"),
+                            "verify_code": str(res.get("verify_code") or ""),
+                        },
+                    )
+                else:
+                    msg = str(res.get("message") or "STOVE 登录失败")
+                    self._log(msg, "error")
+                    self._progress(0.0, "登录失败")
+                    self._emit("stove_login_result", {"status": "error", "method": "stove", "message": msg})
+            except Exception as exc:
+                self._log(f"STOVE 登录异常: {exc}", "error")
+                self._progress(0.0, "登录失败")
+                self._emit("stove_login_result", {"status": "error", "method": "stove", "message": str(exc)})
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+                self._release_busy()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True}
+
+    def verify_stove_otp(
+        self,
+        authorization_code: str = "",
+        otp_session: str = "",
+        verify_type: str = "OTP",
+        otp_code: str = "",
+        raw_path: str = "",
+    ) -> dict[str, Any]:
+        if not self._acquire_busy():
+            return {"ok": False, "error": "当前有任务正在执行，请稍候。"}
+
+        bin_dir = Path(str(raw_path or "").strip() or backend.EXE_DIR)
+        self._progress(0.75, "正在校验 STOVE 二步验证码...")
+        self._log("正在提交 STOVE 二步验证并换取会话令牌...", "step")
+
+        def _worker() -> None:
+            old_out, old_err = sys.stdout, sys.stderr
+            sys.stdout = LogRedirector(self._raw_log)
+            sys.stderr = LogRedirector(self._raw_log)
+            try:
+                res = backend.stove_otp_login(
+                    authorization_code=authorization_code,
+                    otp_session=otp_session,
+                    verify_type=verify_type,
+                    otp_code=otp_code,
+                )
+                if res.get("status") == "ok":
+                    self._progress(1.0, "STOVE 登录凭证已更新")
+                    self._log("STOVE 二步验证通过，账号凭证已保存。", "ok")
+                    self._toast("STOVE 登录成功", "ok")
+                    if (bin_dir / backend.GAME_EXE_NAME).is_file():
+                        status_dict, summary = self._inspect_and_record(bin_dir)
+                        self._log(summary, "info")
+                        self._emit("status", {"status": status_dict, "applyPreset": False})
+                    self._emit("stove_login_result", {"status": "ok", "method": "stove"})
+                else:
+                    msg = str(res.get("message") or "二步验证失败")
+                    self._log(msg, "error")
+                    self._progress(0.0, "验证失败")
+                    self._emit("stove_login_result", {"status": "error", "method": "otp", "message": msg})
+            except Exception as exc:
+                self._log(f"二步验证异常: {exc}", "error")
+                self._progress(0.0, "验证失败")
+                self._emit("stove_login_result", {"status": "error", "method": "otp", "message": str(exc)})
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+                self._release_busy()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True}
+
     def relogin_stove(self, raw_path: str = "") -> dict[str, Any]:
         if not self._acquire_busy():
             return {"ok": False}
         bin_dir = Path(str(raw_path or "").strip() or backend.EXE_DIR)
-        self._progress(0.25, "正在打开浏览器进行 STOVE 账号授权...")
-        self._log("正在拉起默认浏览器进行 STOVE 授权登录，请在网页完成登录...", "step")
+        self._progress(0.25, "正在打开浏览器进行 Google / STOVE 授权...")
+        self._log("正在拉起默认浏览器进行 Google OAuth 授权，请在网页完成登录...", "step")
 
         def _worker() -> None:
             old_out, old_err = sys.stdout, sys.stderr
@@ -596,9 +854,11 @@ class ToolkitAPI:
                     status_dict, summary = self._inspect_and_record(bin_dir)
                     self._log(summary, "info")
                     self._emit("status", {"status": status_dict, "applyPreset": False})
+                self._emit("stove_login_result", {"status": "ok", "method": "google"})
             except Exception as exc:
                 self._log(f"登录取消或失败: {exc}", "error")
                 self._progress(0.0, "登录未完成")
+                self._emit("stove_login_result", {"status": "error", "method": "google", "message": str(exc)})
             finally:
                 sys.stdout, sys.stderr = old_out, old_err
                 self._release_busy()

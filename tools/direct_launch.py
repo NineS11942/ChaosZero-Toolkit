@@ -37,7 +37,7 @@ import uuid
 import webbrowser
 import winreg
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pywintypes
 import win32file
@@ -68,8 +68,17 @@ SIM_OAUTH_CODE_URL = "https://api.onstove.com/sim/oauth/code"
 SIM_OAUTH_CALLBACK_URL = "https://api.onstove.com/sim/oauth/callback"
 SIM_SL_CHECK_URL = "https://api.onstove.com/sim/oauth/sl/check/{state}"
 SIGN_PC_SIGNIN_URL = "https://s-api.onstove.com/sign/v2.1/pc/signin"
+SIGN_PC_TOKEN_URL = "https://s-api.onstove.com/sign/v2.1/pc/token"
 SIGN_PC_REFRESH_URL = "https://s-api.onstove.com/sign/v2.0/pc/refresh"
 GAME_CHECK_URL = f"https://s-api.onstove.com/gc/v1.4/check/{GAME_ID}"
+STOVE_AUTH_CAPTCHA_URL = "https://accounts.onstove.com/auth/captcha"
+OTP_SESSION_URL = "https://api.onstove.com/auth-secure/v1.0/otp/session"
+OTP_SESSION_VERIFY_URL = "https://api.onstove.com/auth-secure/v1.0/otp/session/verify"
+OTP_SESSION_STATUS_URL = "https://api.onstove.com/auth-secure/v1.0/otp/session/status"
+
+# Verified against STOVE IdentityLib.dll (AES-128-ECB + PKCS7 + Uppercase Hex)
+PINE_ENCRYPT_KEY_HEX = "5d41037aadbc92a755ee6b86257d5ee9"
+CAPTCHA_SITE_SIGN_IN_KEY = "4lmwALnopGieNmBSYs9jKsH5meeAbtSj"
 
 COUNTRY_TZ_MAP = {
     "HK": ("Asia/Hong_Kong", 480),
@@ -364,6 +373,213 @@ def google_browser_login(caller_detail: str, gds: dict[str, Any], timeout_sec: i
         done_srv.stop()
 
 
+def encrypt_stove_password(plain_password: str) -> str:
+    """Encrypt STOVE account password with AES-128-ECB + PKCS7 + uppercase hex (IdentityLib protocol)."""
+    key = bytes.fromhex(PINE_ENCRYPT_KEY_HEX)
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(plain_password.encode("utf-8")) + padder.finalize()
+    cipher = Cipher(algorithms.AES(key), modes.ECB())
+    enc = cipher.encryptor()
+    return (enc.update(padded) + enc.finalize()).hex().upper()
+
+
+def get_session_context(session_path: str) -> tuple[str, dict[str, Any], str, dict[str, Any]]:
+    session = load_session(session_path)
+    caller_detail = get_or_create_caller_detail(session)
+    reg = read_sgup_registry()
+    lang = reg.get("defaultLang") or session.get("lang") or "zh-cn"
+    cached_member = session.get("member") if isinstance(session.get("member"), dict) else {}
+    gds = build_gds_info(str(cached_member.get("country_cd") or "HK"), lang=lang, member=cached_member)
+    return caller_detail, session, lang, gds
+
+
+def build_stove_captcha_url(caller_detail: str, lang: str = "zh-cn") -> str:
+    qs = urlencode(
+        {
+            "callerDetail": caller_detail,
+            "callerId": "STOVE_LAUNCHER",
+            "siteKey": CAPTCHA_SITE_SIGN_IN_KEY,
+            "lang": lang or "zh-cn",
+        }
+    )
+    return f"{STOVE_AUTH_CAPTCHA_URL}?{qs}"
+
+
+def _format_stove_signin_error(code: Any, msg: str) -> str:
+    low = str(msg or "").lower()
+    if code in (49700, 49701, 49702) or "captcha" in low:
+        return "需要完成 STOVE 安全验证。"
+    if "password" in low or "invalid" in low or "not match" in low or code in (49001, 49002, 49101, 49102, 49104):
+        return f"STOVE 账号或密码错误 (code={code}: {msg})"
+    if "block" in low or "lock" in low or "suspend" in low:
+        return f"该账号当前受限或已锁定，请先在 STOVE 网页端确认状态 (code={code}: {msg})"
+    return f"STOVE 登录失败 (code={code}: {msg or 'unknown error'})"
+
+
+def stove_password_signin(
+    session_path: str,
+    user_id: str,
+    password: str,
+    captcha_token: str = "",
+) -> dict[str, Any]:
+    """Sign in directly with STOVE ID/Email + Password (provider_cd='SO')."""
+    uid = str(user_id or "").strip()
+    pwd = str(password or "")
+    if not uid or not pwd:
+        return {"status": "error", "code": -1, "message": "请输入 STOVE 账号与密码。"}
+
+    caller_detail, session, lang, gds = get_session_context(session_path)
+    signin_payload = {
+        "client_id": STOVE_CLIENT_ID,
+        "service_id": "Launcher",
+        "provider_cd": "SO",
+        "provider_data": {
+            "user_id": uid,
+            "password": encrypt_stove_password(pwd),
+        },
+        "inflow_path": "LAUNCHER",
+        "game_no": 0,
+        "gds_info": gds,
+    }
+    s_headers = stove_api_headers(caller_detail, "STOVE_LAUNCHER", gds)
+    if captcha_token:
+        s_headers["Captcha-Token"] = str(captcha_token).strip()
+
+    s_status, s_body = http_json(SIGN_PC_SIGNIN_URL, method="POST", payload=signin_payload, headers=s_headers)
+    s_code = s_body.get("code")
+    s_msg = str(s_body.get("message") or "")
+    s_val = s_body.get("value") if isinstance(s_body.get("value"), dict) else {}
+
+    # 1. Direct sign-in succeeded
+    if s_status == 200 and s_code == 0 and s_val.get("access_token") and s_val.get("refresh_token"):
+        print(
+            f"[AUTH] STOVE 账密登录成功! access_token={mask_token(str(s_val.get('access_token', '')))}",
+            flush=True,
+        )
+        session, gds = _persist_launcher_session(
+            session_path, session, caller_detail, lang, s_val, provider_cd="SO"
+        )
+        _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
+        if game_val is None:
+            return {"status": "error", "code": -2, "message": f"STOVE 账号已登录，但换取 {GAME_ID} 游戏令牌失败。"}
+        member = session.get("member") if isinstance(session.get("member"), dict) else {}
+        return {
+            "status": "ok",
+            "member_no": str(member.get("member_no") or ""),
+            "nickname": str(member.get("nickname") or ""),
+            "region": str(member.get("country_cd") or gds.get("nation") or "HK"),
+        }
+
+    # 2. Captcha required / expired
+    if s_code in (49700, 49701, 49702) or "captcha" in s_msg.lower():
+        return {
+            "status": "captcha_required",
+            "code": s_code,
+            "message": s_msg or "captcha is required",
+            "captcha_url": build_stove_captcha_url(caller_detail, lang),
+        }
+
+    # 3. Secondary OTP / Authenticator challenge
+    auth_code = str(s_val.get("authorization_code") or "").strip()
+    if auth_code:
+        verify_type = str(s_val.get("verify_type") or "OTP").strip()
+        otp_session = str(s_val.get("session") or "").strip()
+        verify_code = ""
+        if not otp_session:
+            otp_payload = {
+                "authorization_code": auth_code,
+                "verify_type": verify_type,
+                "gds_info": gds,
+            }
+            o_status, o_body = http_json(OTP_SESSION_URL, method="POST", payload=otp_payload, headers=s_headers)
+            o_val = o_body.get("value") if isinstance(o_body.get("value"), dict) else {}
+            if o_status == 200 and o_body.get("code") == 0 and o_val.get("session"):
+                otp_session = str(o_val.get("session") or "")
+                verify_code = str(o_val.get("verify_code") or "")
+        return {
+            "status": "otp_required",
+            "code": s_code,
+            "message": s_msg or "需要进行二步验证 (OTP)",
+            "authorization_code": auth_code,
+            "verify_type": verify_type,
+            "session": otp_session,
+            "verify_code": verify_code,
+        }
+
+    return {
+        "status": "error",
+        "code": s_code,
+        "message": _format_stove_signin_error(s_code, s_msg),
+    }
+
+
+def stove_otp_verify_and_finish(
+    session_path: str,
+    authorization_code: str,
+    otp_session: str,
+    verify_type: str = "OTP",
+    otp_code: str = "",
+) -> dict[str, Any]:
+    """Verify STOVE 2FA/OTP challenge and exchange authorization_code for Launcher + Game tokens."""
+    caller_detail, session, lang, gds = get_session_context(session_path)
+    headers = stove_api_headers(caller_detail, "STOVE_LAUNCHER", gds)
+
+    code_clean = str(otp_code or "").strip()
+    if code_clean:
+        v_payload = {
+            "verify_type": verify_type or "OTP",
+            "session": otp_session,
+            "verify_data": {"code": code_clean},
+        }
+        v_status, v_body = http_json(OTP_SESSION_VERIFY_URL, method="POST", payload=v_payload, headers=headers)
+        if v_status != 200 or v_body.get("code") != 0:
+            return {
+                "status": "error",
+                "code": v_body.get("code"),
+                "message": f"二步验证码校验失败 (code={v_body.get('code')}: {v_body.get('message')})",
+            }
+    elif otp_session:
+        st_url = f"{OTP_SESSION_STATUS_URL}?{urlencode({'session': otp_session})}"
+        st_status, st_body = http_json(st_url, method="GET", headers=headers)
+        st_val = st_body.get("value") if isinstance(st_body.get("value"), dict) else {}
+        if st_status != 200 or st_body.get("code") != 0 or str(st_val.get("status") or "").lower() != "success":
+            return {
+                "status": "error",
+                "code": st_body.get("code"),
+                "message": "尚未检测到验证通过，请输入 6 位动态验证码或在 STOVE App 确认后重试。",
+            }
+
+    tok_payload = {
+        "client_id": STOVE_CLIENT_ID,
+        "service_id": "Launcher",
+        "grant_type": "authorization_code",
+        "code": authorization_code,
+        "gds_info": gds,
+    }
+    t_status, t_body = http_json(SIGN_PC_TOKEN_URL, method="POST", payload=tok_payload, headers=headers)
+    t_val = t_body.get("value") if isinstance(t_body.get("value"), dict) else {}
+    if t_status != 200 or t_body.get("code") != 0 or not t_val.get("access_token"):
+        return {
+            "status": "error",
+            "code": t_body.get("code"),
+            "message": f"换取 STOVE 会话令牌失败 (code={t_body.get('code')}: {t_body.get('message')})",
+        }
+
+    session, gds = _persist_launcher_session(
+        session_path, session, caller_detail, lang, t_val, provider_cd="SO"
+    )
+    _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
+    if game_val is None:
+        return {"status": "error", "code": -2, "message": f"验证通过，但换取 {GAME_ID} 游戏令牌失败。"}
+    member = session.get("member") if isinstance(session.get("member"), dict) else {}
+    return {
+        "status": "ok",
+        "member_no": str(member.get("member_no") or ""),
+        "nickname": str(member.get("nickname") or ""),
+        "region": str(member.get("country_cd") or gds.get("nation") or "HK"),
+    }
+
+
 def refresh_launcher_session(caller_detail: str, refresh_token: str, gds: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     payload = {
         "client_id": STOVE_CLIENT_ID,
@@ -376,7 +592,7 @@ def refresh_launcher_session(caller_detail: str, refresh_token: str, gds: dict[s
     if status == 200 and body.get("code") == 0 and isinstance(body.get("value"), dict):
         return True, body["value"]
     print(
-        f"[AUTH] 静默刷新失败 (HTTP {status}, code={body.get('code')}, msg={body.get('message')!r})，将切换为浏览器 Google 登录。",
+        f"[AUTH] 静默刷新失败 (HTTP {status}, code={body.get('code')}, msg={body.get('message')!r})，需要重新登录 STOVE。",
         flush=True,
     )
     return False, body
@@ -423,11 +639,14 @@ def _persist_launcher_session(
     caller_detail: str,
     lang: str,
     launcher_val: dict[str, Any],
+    provider_cd: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cached_member = session.get("member") if isinstance(session.get("member"), dict) else {}
     member = dict(cached_member)
     if isinstance(launcher_val.get("member"), dict):
         member.update(launcher_val["member"])
+    if provider_cd and not member.get("provider_cd"):
+        member["provider_cd"] = provider_cd
     now = int(time.time())
     expire_in = int(launcher_val.get("expire_in") or 21600)
     expires_in = int(launcher_val.get("expires_in") or expire_in * 1000)
@@ -439,6 +658,7 @@ def _persist_launcher_session(
         {
             "caller_detail": caller_detail,
             "lang": lang,
+            "provider_cd": str(provider_cd or member.get("provider_cd") or member.get("login_provider_cd") or session.get("provider_cd") or "GP"),
             "access_token": new_at,
             "refresh_token": new_rt,
             "expire_in": expire_in,
@@ -503,7 +723,7 @@ def ensure_auth_session(
             f"[AUTH] Google 登录成功! access_token={mask_token(str(launcher_val.get('access_token', '')))}",
             flush=True,
         )
-        session, gds = _persist_launcher_session(session_path, session, caller_detail, lang, launcher_val)
+        session, gds = _persist_launcher_session(session_path, session, caller_detail, lang, launcher_val, provider_cd="GP")
         _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
 
     if game_val is None:
@@ -588,7 +808,7 @@ def build_required_info(caller_detail: str, session: dict[str, Any], tok: dict[s
     guid = str(user.get("user_id") or member.get("guid") or member_no)
     nickname = str(member.get("nickname") or f"User{member_no}")
     country_cd = str(member.get("country_cd") or gds["nation"])
-    provider_cd = str(member.get("provider_cd") or "GP")
+    provider_cd = str(member.get("provider_cd") or member.get("login_provider_cd") or session.get("provider_cd") or "GP")
     account_type = str(member.get("account_type") if member.get("account_type") not in (None, "") else "9")
     person_verify = "1" if str(member.get("person_verify_yn") or "N").upper() in ("Y", "1", "TRUE") else "0"
     parent_verify = "1" if str(member.get("parent_verify_yn") or "N").upper() in ("Y", "1", "TRUE") else "0"
