@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChaosZero Toolkit</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='1.5' y='1.5' width='25' height='25' rx='6' fill='%23171C24' stroke='%232D3746' stroke-width='1.5'/%3E%3Cpath d='M16.2 5.5L8.8 15.2H14.1L11.8 22.5L19.2 12.8H13.9L16.2 5.5Z' fill='%23E05033'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Single-line compact top bar -->
+    <header class="topbar" id="topbar">
+      <div class="topbar-brand">
+        <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" fill="none" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="25" height="25" rx="6" fill="#171C24" stroke="#2D3746" stroke-width="1.5"/>
+          <path d="M16.2 5.5L8.8 15.2H14.1L11.8 22.5L19.2 12.8H13.9L16.2 5.5Z" fill="#E05033"/>
+        </svg>
+        <div class="brand-titles">
+          <span class="brand-wordmark">ChaosZero Toolkit</span>
+          <span class="brand-meta">卡俄斯：零号梦魇 · v3.2.0</span>
+        </div>
+      </div>
+
+      <nav class="topbar-actions" aria-label="工具栏操作">
+        <button type="button" class="btn-update" id="btnUpdateNotice" hidden>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 12.5V3.5M4.8 6.7L8 3.5l3.2 3.2"/>
+          </svg>
+          <span id="updateNoticeLabel">发现新版</span>
+        </button>
+        <button type="button" class="btn-ghost" id="btnRelogin" data-lockable>
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="6" cy="8" r="3"/>
+            <path d="M9 8h5.5M12.5 8v2.2"/>
+          </svg>
+          <span>重新登录 STOVE</span>
+        </button>
+        <button type="button" class="btn-outline" id="btnRefresh" data-lockable>
+          <svg class="icon-refresh" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/>
+            <path d="M13.5 2.75v2.75h-2.75"/>
+          </svg>
+          <span>刷新状态</span>
+        </button>
+      </nav>
+    </header>
+
+    <main class="workspace">
+      <!-- Band 1: Unified Launcher Deck (Readiness + Primary CTA + Path + 4-Column Health Strip) -->
+      <section class="panel deck-panel" aria-labelledby="deckTitle">
+        <div class="deck-stage">
+          <div class="deck-summary">
+            <div class="deck-headline-row">
+              <span class="status-square" id="deckIndicator" aria-hidden="true"></span>
+              <h1 class="deck-title" id="deckTitle">正在检测游戏环境</h1>
+            </div>
+            <p class="deck-desc" id="deckDesc">正在校验安装目录、补丁状态、繁中语言包与 STOVE 登录凭证。</p>
+          </div>
+
+          <div class="deck-actions" id="deckActions">
+            <button type="button" class="btn-primary" id="btnInstall" data-lockable>
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 2.5v7.5M5 7.2L8 10.2l3-3"/>
+                <path d="M2.5 12.5h11"/>
+              </svg>
+              <span id="btnInstallLabel">一键安装补丁</span>
+            </button>
+
+            <button type="button" class="btn-secondary" id="btnLaunch" data-lockable>
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+                <path d="M4.5 3.2L12.8 8 4.5 12.8V3.2Z"/>
+              </svg>
+              <span id="btnLaunchLabel">免 STOVE 启动游戏</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="path-row">
+          <div class="path-bar">
+            <label class="sr-only" for="inputGameBin">游戏 bin 目录路径</label>
+            <input
+              type="text"
+              id="inputGameBin"
+              class="path-input"
+              placeholder="请选择 ChaosZeroNightmare 或其 bin 目录..."
+              spellcheck="false"
+              autocomplete="off"
+            >
+            <div class="path-bar-actions">
+              <button type="button" class="path-btn" id="btnBrowse" data-lockable>
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>
+                </svg>
+                <span>浏览目录</span>
+              </button>
+              <button type="button" class="path-btn path-btn-accent" id="btnAutoFind" data-lockable>
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="7.2" cy="7.2" r="4.5"/>
+                  <path d="M10.6 10.6L14 14"/>
+                </svg>
+                <span>自动扫描</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="telemetry-strip telemetry-strip-4" role="status" aria-live="polite">
+          <div class="telemetry-cell">
+            <span class="telemetry-label">主程序补丁</span>
+            <span class="telemetry-value" id="stExeVal">等待检测</span>
+            <span class="telemetry-sub" id="stExeSub">检查 ssr-stove-shield.exe</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">游戏进程</span>
+            <span class="telemetry-value" id="stProcVal">等待检测</span>
+            <span class="telemetry-sub" id="stProcSub">读写安全检查</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">繁中语言包</span>
+            <span class="telemetry-value" id="stZhtVal">等待检测</span>
+            <span class="telemetry-sub" id="stZhtSub">SSRA 资源校验</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">STOVE 凭证</span>
+            <span class="telemetry-value" id="stAuthVal">等待检测</span>
+            <span class="telemetry-sub" id="stAuthSub">免启动器直连</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Band 2: In-Game Hotkey Reference + Prominent Inline Donate QR + Maintenance Footer -->
+      <section class="panel ops-panel" aria-label="局内操作指引与赞赏支持">
+        <div class="ops-grid ops-grid-oss">
+          <!-- Left Pane: In-Game Controls & Hotkey Quick Reference -->
+          <div class="ops-pane ops-pane-guide-oss">
+            <div class="panel-head">
+              <h2>局内调节与快捷键</h2>
+            </div>
+
+            <p class="guide-intro">
+              全局倍速、跳动画、丝滑出牌与自动繁转简均可在局内悬浮球实时调节并自动记忆，无需在启动器预设。游戏内保持「繁体中文」即可自动转简且热更免维护。
+            </p>
+
+            <dl class="hotkey-grid hotkey-grid-3">
+              <div class="hotkey-item">
+                <dt><kbd>F12</kbd></dt>
+                <dd>悬浮球显隐</dd>
+              </div>
+              <div class="hotkey-item">
+                <dt><kbd>F9</kbd></dt>
+                <dd>循环切换倍速</dd>
+              </div>
+              <div class="hotkey-item">
+                <dt><kbd>F10</kbd></dt>
+                <dd>重置 1x 原速</dd>
+              </div>
+              <div class="hotkey-item">
+                <dt><kbd>F11</kbd></dt>
+                <dd>跳过技能动画</dd>
+              </div>
+              <div class="hotkey-item">
+                <dt><kbd>F8</kbd></dt>
+                <dd>丝滑出牌模式</dd>
+              </div>
+              <div class="hotkey-item">
+                <dt><kbd>F7</kbd></dt>
+                <dd>繁转简开关</dd>
+              </div>
+            </dl>
+
+            <p class="free-banner">
+              完全免费开源 (GPL-3.0) · 若通过闲鱼、淘宝或付费群购得请立即申请退款
+            </p>
+          </div>
+
+          <!-- Right Pane: Prominent Inline Sponsor QR (Click to Enlarge) -->
+          <div class="ops-pane ops-pane-donate">
+            <div class="panel-head donate-pane-head">
+              <h2>赞赏支持</h2>
+              <span class="donate-tag">微信扫码</span>
+            </div>
+
+            <button type="button" class="donate-qr-trigger" id="btnDonate" aria-label="点击放大 9S 的赞赏码">
+              <img src="donate_qr_thumb.jpg" alt="9S 的赞赏码" class="donate-qr-thumb" width="124" height="124">
+            </button>
+
+            <p class="donate-pane-caption">免费开源 · 欢迎请 9S 喝杯咖啡</p>
+          </div>
+        </div>
+
+        <!-- Clean Open-Source Link & Maintenance Footer -->
+        <div class="panel-footer">
+          <div class="footer-left">
+            <button type="button" class="btn-link" id="btnOpenRepo">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <path d="M8 1.4a6.6 6.6 0 0 0-2.09 12.86c.33.06.45-.14.45-.32v-1.14c-1.84.4-2.23-.88-2.23-.88-.3-.76-.74-.96-.74-.96-.6-.42.05-.41.05-.41.67.05 1.02.69 1.02.69.59 1.02 1.56.72 1.94.55.06-.43.23-.72.42-.89-1.47-.17-3.01-.73-3.01-3.27 0-.72.26-1.31.68-1.78-.07-.17-.3-.85.06-1.76 0 0 .56-.18 1.82.68a6.35 6.35 0 0 1 3.32 0c1.26-.86 1.82-.68 1.82-.68.36.91.13 1.59.06 1.76.42.47.68 1.06.68 1.78 0 2.55-1.55 3.1-3.02 3.26.24.21.45.61.45 1.23v1.83c0 .18.12.39.46.32A6.6 6.6 0 0 0 8 1.4Z"/>
+              </svg>
+              <span>开源仓库 · NineS11942/ChaosZero-Toolkit</span>
+            </button>
+          </div>
+
+          <button type="button" class="btn-ghost btn-danger-ghost" id="btnRestore" data-lockable>
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 6.5A5 5 0 1 1 5 11.7"/>
+              <path d="M3.5 3.2v3.3h3.3"/>
+            </svg>
+            <span>纯净还原原版</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Band 3: Progress + Terminal Console -->
+      <section class="panel console-panel" aria-labelledby="heading-log">
+        <div class="console-head">
+          <div class="console-title-group">
+            <h2 id="heading-log">运行日志</h2>
+            <span class="progress-text" id="progressText">就绪</span>
+          </div>
+          <div class="console-tools">
+            <span class="progress-pct num" id="progressPct">0%</span>
+            <button type="button" class="btn-text" id="btnClearLog">清空</button>
+          </div>
+        </div>
+
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+
+        <div class="log-well" id="logBox" role="log" aria-live="polite" tabindex="0"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Clean in-app modal dialog -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalBody">
+      <h2 class="modal-title" id="modalTitle">提示</h2>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-actions" id="modalActions"></div>
+    </div>
+  </div>
+
+  <!-- Donate & Anti-Resale Official Attribution Modal -->
+  <div class="modal-backdrop" id="donateBackdrop" hidden>
+    <div class="modal-dialog modal-donate" role="dialog" aria-modal="true" aria-labelledby="donateTitle">
+      <h2 class="modal-title" id="donateTitle">赞赏支持 · 9S</h2>
+      <p class="donate-lead">
+        本工具完全免费开源。如果对你的游戏体验有帮助，欢迎微信扫码请作者喝杯咖啡。
+      </p>
+      <div class="donate-qr-frame">
+        <img src="donate_qr.jpg" alt="9S 的微信赞赏码" class="donate-qr-img" width="240" height="240">
+      </div>
+      <p class="donate-notice">
+        防盗卖声明：本项目仅在 GitHub 官方仓库免费发布。若你是通过闲鱼、淘宝或付费群购买所得，请立即申请退款并举报倒卖商家。
+      </p>
+      <div class="modal-actions">
+        <button type="button" class="btn-outline" id="btnDonateRepo">访问 GitHub 官方仓库</button>
+        <button type="button" class="btn-primary" id="btnDonateClose">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subtle non-blocking toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

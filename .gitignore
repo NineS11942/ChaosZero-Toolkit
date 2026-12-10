@@ -1,0 +1,35 @@
+# Python & build caches
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# PyInstaller & local executables
+toolkit_ui/build_pyi/
+*.exe
+*.spec
+
+# Runtime generated artifacts
+speedmod/dist/
+speedmod/build/
+
+# User credentials, local settings & game backups (NEVER commit)
+stove_session.json
+toolkit_settings.json
+backup/
+*.orig
+*.orig.*
+*.patching
+*.restoring
+*.jsonl
+*.log
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

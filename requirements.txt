@@ -1,0 +1,6 @@
+pywebview>=5.3
+pefile>=2023.2.7
+pywin32>=306
+cryptography>=42.0.0
+Pillow>=10.0.0
+pyinstaller>=6.0.0

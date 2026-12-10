@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""
+Direct launcher for Chaos Zero Nightmare (STOVE_CHAOSZERO) without STOVE.exe.
+
+Flow:
+  1. Reuse cached refresh_token from stove_session.json via STOVE pc/refresh
+     (persisting rotated refresh_token immediately, never calling /signout).
+  2. If no valid session exists (or --login is specified), open Google OAuth
+     in the default system browser via STOVE's /sim/oauth/code (sign_type=sl),
+     poll /sim/oauth/sl/check/{state} for the Google token exchanged on STOVE's
+     backend (no client_secret or registry edits needed), and sign in via
+     /sign/v2.1/pc/signin.
+  3. Exchange the Launcher token for a STOVE_CHAOSZERO game-scoped token via
+     /sign/v2.1/game/signin (falling back to v2.0/game/signin or Launcher token).
+  4. Host the STOVE PCSDK Named Pipe IPC handshake (Packets 1000 -> 2000 -> 2001)
+     with exit_when_launcher_yn="n" and launch the game directly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import http.server
+import json
+import os
+import secrets
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import webbrowser
+import winreg
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import pywintypes
+import win32file
+import win32pipe
+import win32security
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+# Constants
+STOVE_CLIENT_ID = "ade4eef6ece95851357ac0b0276361d3d65078938cd33ad4718365b05119f24f"
+GAME_ID = "STOVE_CHAOSZERO"
+PIPE_NAME = rf"\\.\pipe\15BADE76-0E87-422B-A75B-B2049FE5F5F5\{GAME_ID}"
+DEFAULT_GAME_ROOT = r"C:\Games\ChaosZeroNightmare"
+UCLDR_REL = os.path.join("bin", "ucldr_ChaosZeroNightmare_GL_loader_x64.exe")
+GAME_EXE_ARG = r"bin\ssr-stove-shield.exe"
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_SESSION_PATH = os.path.join(REPO_ROOT, "stove_session.json")
+
+SIM_OAUTH_CODE_URL = "https://api.onstove.com/sim/oauth/code"
+SIM_OAUTH_CALLBACK_URL = "https://api.onstove.com/sim/oauth/callback"
+SIM_SL_CHECK_URL = "https://api.onstove.com/sim/oauth/sl/check/{state}"
+SIGN_PC_SIGNIN_URL = "https://s-api.onstove.com/sign/v2.1/pc/signin"
+SIGN_PC_REFRESH_URL = "https://s-api.onstove.com/sign/v2.0/pc/refresh"
+GAME_CHECK_URL = f"https://s-api.onstove.com/gc/v1.4/check/{GAME_ID}"
+
+COUNTRY_TZ_MAP = {
+    "HK": ("Asia/Hong_Kong", 480),
+    "TW": ("Asia/Taipei", 480),
+    "CN": ("Asia/Shanghai", 480),
+    "SG": ("Asia/Singapore", 480),
+    "JP": ("Asia/Tokyo", 540),
+    "KR": ("Asia/Seoul", 540),
+    "US": ("America/Los_Angeles", -480),
+}
+
+
+def mask_token(tok: str) -> str:
+    if not tok:
+        return "<empty>"
+    if len(tok) <= 12:
+        return f"<{len(tok)} chars>"
+    return f"{tok[:6]}~{tok[-4:]} (len={len(tok)})"
+
+
+def read_sgup_registry() -> dict[str, str]:
+    info: dict[str, str] = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"SOFTWARE\SGUP") as key:
+            for name in ("CallerDetail", "defaultLang"):
+                try:
+                    val, _ = winreg.QueryValueEx(key, name)
+                    if val:
+                        info[name] = str(val)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return info
+
+
+def get_or_create_caller_detail(session: dict[str, Any]) -> str:
+    reg = read_sgup_registry()
+    if reg.get("CallerDetail"):
+        return reg["CallerDetail"]
+    if session.get("caller_detail"):
+        return str(session["caller_detail"])
+    seed = f"{os.environ.get('COMPUTERNAME', 'PC')}-{uuid.getnode()}-stove"
+    return hashlib.sha1(seed.encode("utf-8")).hexdigest()
+
+
+def build_gds_info(country_cd: str = "HK", lang: str = "zh-cn", member: dict[str, Any] | None = None) -> dict[str, Any]:
+    member = member or {}
+    cc = str(member.get("country_cd") or country_cd or "HK").upper()
+    default_tz, default_off = COUNTRY_TZ_MAP.get(cc, ("Asia/Hong_Kong", 480))
+    tz = str(member.get("timezone") or default_tz)
+    raw_off = member.get("utc_offset")
+    try:
+        parsed_off = int(raw_off) if raw_off not in (None, "") else 0
+    except (ValueError, TypeError):
+        parsed_off = 0
+    # STOVE signin often returns utc_offset=0 even for Asia/* timezones; fall back to timezone default.
+    utc_off = parsed_off if (parsed_off != 0 or tz in ("UTC", "Etc/UTC", "Europe/London")) else default_off
+    return {
+        "is_default": False,
+        "nation": cc,
+        "regulation": "NONE",
+        "timezone": tz,
+        "utc_offset": utc_off,
+        "lang": lang.lower(),
+    }
+
+
+def http_json(
+    url: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 20,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else None
+    req_headers = dict(headers or {})
+    if data is not None and "Content-Type" not in req_headers:
+        req_headers["Content-Type"] = "application/json"
+
+    # Prefer direct connection (works cleanly with Clash TUN), fall back to system proxy on transport error.
+    openers = [
+        urllib.request.build_opener(urllib.request.ProxyHandler({})),
+        urllib.request.build_opener(),
+    ]
+    last_err: Exception | None = None
+    for idx, opener in enumerate(openers):
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return resp.status, json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                parsed = {"raw": raw[:300]}
+            return he.code, parsed
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = exc
+            if idx == 0:
+                continue
+            raise
+    raise RuntimeError(f"HTTP request failed for {url}: {last_err}")
+
+
+def stove_api_headers(
+    caller_detail: str,
+    caller_id: str,
+    gds: dict[str, Any],
+    bearer_token: str | None = None,
+    platform_type: str | None = None,
+) -> dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "Accept-Language": "zh-CN",
+        "Caller-Detail": caller_detail,
+        "Caller-ID": caller_id,
+        "Transaction-ID": str(uuid.uuid4()),
+        "User-Agent": "STOVEAPIClient/3.0",
+        "X-Lang": str(gds.get("lang", "zh-cn")),
+        "X-Nation": str(gds.get("nation", "HK")),
+        "X-Timezone": str(gds.get("timezone", "Asia/Hong_Kong")),
+        "X-Utc-Offset": str(gds.get("utc_offset", 480)),
+    }
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    if platform_type:
+        headers["platform-type"] = platform_type
+    return headers
+
+
+def load_session(path: str) -> dict[str, Any]:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"[WARN] Failed reading {path}: {exc}", flush=True)
+        return {}
+
+
+def save_session(path: str, session: dict[str, Any]) -> None:
+    tmp = f"{path}.tmp"
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(session, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+class _DoneCallbackServer:
+    """Tiny localhost HTTP page shown to the browser after Google login finishes."""
+
+    def __init__(self) -> None:
+        self.hit_event = threading.Event()
+        hit_evt = self.hit_event
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                hit_evt.set()
+                html = (
+                    "<!doctype html><html><head><meta charset='utf-8'>"
+                    "<title>STOVE Google Login</title>"
+                    "<style>body{font-family:system-ui,sans-serif;background:#12151c;color:#e6edf3;"
+                    "display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}"
+                    ".card{background:#1b2130;border:1px solid #2e384d;border-radius:12px;"
+                    "padding:28px 36px;text-align:center;max-width:420px;}"
+                    "h2{margin:0 0 10px;color:#58d68d;}p{margin:0;color:#b8c2d1;line-height:1.6;}</style>"
+                    "</head><body><div class='card'><h2>Google 登录已完成</h2>"
+                    "<p>正在获取 STOVE 会话并启动《卡厄思梦境》，你可以直接关闭此标签页。</p>"
+                    "</div></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        class ReusableTCPServer(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        self._httpd = ReusableTCPServer(("127.0.0.1", 0), Handler)
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    @property
+    def done_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/done"
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        try:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+        except Exception:
+            pass
+
+
+def google_browser_login(caller_detail: str, gds: dict[str, Any], timeout_sec: int = 300) -> dict[str, Any]:
+    """Perform Google OAuth via default browser + STOVE /sim/oauth/sl/check polling."""
+    done_srv = _DoneCallbackServer()
+    done_srv.start()
+    try:
+        sim_headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Origin": "https://accounts.onstove.com",
+            "Referer": "https://accounts.onstove.com/",
+        }
+        code_payload = {
+            "client_id": STOVE_CLIENT_ID,
+            "sns_type": "google",
+            "callback_url": SIM_OAUTH_CALLBACK_URL,
+            "redirect_url": done_srv.done_url,
+            "inflow_path": "LAUNCHER",
+            "sign_type": "sl",
+            "forever": True,
+            "game_no": 0,
+        }
+        status, body = http_json(SIM_OAUTH_CODE_URL, method="POST", payload=code_payload, headers=sim_headers)
+        if status != 200 or body.get("code") != 0:
+            raise RuntimeError(f"/sim/oauth/code failed: HTTP {status}, body={body}")
+
+        val = body.get("value") or {}
+        popup_url = str(val.get("popup_url") or "")
+        state = str(val.get("state") or parse_qs(urlparse(popup_url).query).get("state", [""])[0])
+        if not popup_url or not state:
+            raise RuntimeError(f"/sim/oauth/code missing popup_url/state: {body}")
+
+        print("[AUTH] 正在打开系统默认浏览器进行 Google 登录...", flush=True)
+        print(f"[AUTH] 如果浏览器未自动弹出，请手动打开：\n       {popup_url}", flush=True)
+        webbrowser.open(popup_url, new=1, autoraise=True)
+
+        # Poll /sim/oauth/sl/check/{state}
+        deadline = time.time() + timeout_sec
+        sns_access_token = ""
+        check_url = SIM_SL_CHECK_URL.format(state=state)
+        print("[AUTH] 等待 Google 授权完成...", flush=True)
+        while time.time() < deadline:
+            c_status, c_body = http_json(check_url, method="GET", headers=sim_headers)
+            c_code = c_body.get("code")
+            if c_status == 200 and c_code == 0:
+                c_val = c_body.get("value") or {}
+                sns_access_token = str(c_val.get("sns_access_token") or "")
+                if sns_access_token:
+                    print("[AUTH] 已收到 Google OAuth 授权令牌，正在换取 STOVE 会话...", flush=True)
+                    break
+            elif c_code == 91032:
+                # 91032 = Not Signed Yet
+                pass
+            else:
+                raise RuntimeError(f"/sim/oauth/sl/check failed: HTTP {c_status}, code={c_code}, msg={c_body.get('message')}")
+
+            # Wake immediately if /done callback fired, otherwise poll every 1.2s
+            done_srv.hit_event.wait(1.2)
+            done_srv.hit_event.clear()
+
+        if not sns_access_token:
+            raise TimeoutError(f"等待 Google 登录超时 ({timeout_sec}s)")
+
+        # Exchange Google sns_access_token for STOVE Launcher session
+        signin_payload = {
+            "client_id": STOVE_CLIENT_ID,
+            "service_id": "Launcher",
+            "provider_cd": "GP",
+            "provider_data": {"token": sns_access_token},
+            "inflow_path": "LAUNCHER",
+            "game_no": 0,
+            "gds_info": gds,
+        }
+        s_headers = stove_api_headers(caller_detail, "STOVE_LAUNCHER", gds)
+        s_status, s_body = http_json(SIGN_PC_SIGNIN_URL, method="POST", payload=signin_payload, headers=s_headers)
+        if s_status != 200 or s_body.get("code") != 0:
+            raise RuntimeError(
+                f"STOVE pc/signin failed: HTTP {s_status}, code={s_body.get('code')}, msg={s_body.get('message')}"
+            )
+
+        s_val = s_body.get("value") or {}
+        if not s_val.get("access_token") or not s_val.get("refresh_token"):
+            raise RuntimeError(f"STOVE pc/signin returned unexpected keys: {list(s_val.keys())}")
+        return s_val
+    finally:
+        done_srv.stop()
+
+
+def refresh_launcher_session(caller_detail: str, refresh_token: str, gds: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    payload = {
+        "client_id": STOVE_CLIENT_ID,
+        "service_id": "Launcher",
+        "refresh_token": refresh_token,
+        "gds_info": gds,
+    }
+    headers = stove_api_headers(caller_detail, "STOVE_LAUNCHER", gds)
+    status, body = http_json(SIGN_PC_REFRESH_URL, method="POST", payload=payload, headers=headers)
+    if status == 200 and body.get("code") == 0 and isinstance(body.get("value"), dict):
+        return True, body["value"]
+    print(
+        f"[AUTH] 静默刷新失败 (HTTP {status}, code={body.get('code')}, msg={body.get('message')!r})，将切换为浏览器 Google 登录。",
+        flush=True,
+    )
+    return False, body
+
+
+def fetch_game_session(
+    caller_detail: str,
+    launcher_access_token: str,
+    gds: dict[str, Any],
+) -> tuple[int, dict[str, Any] | None]:
+    """Call STOVE GameCheckerRequest (/gc/v1.4/check/STOVE_CHAOSZERO) to obtain GUID game token."""
+    payload = {
+        "device_info": {
+            "device_id": caller_detail,
+            "device_key": caller_detail,
+        },
+        "gds_info": gds,
+        "skip_provider_check": False,
+        "skip_session_check": False,
+        "build_id": "",
+    }
+    headers = stove_api_headers(
+        caller_detail,
+        "STOVE_LAUNCHER",
+        gds,
+        bearer_token=launcher_access_token,
+        platform_type="PC",
+    )
+    status, body = http_json(GAME_CHECK_URL, method="POST", payload=payload, headers=headers)
+    code = body.get("code")
+    val = body.get("value") if isinstance(body.get("value"), dict) else {}
+    print(
+        f"[AUTH] gc/v1.4/check/{GAME_ID} -> HTTP {status}, code={code}, msg={body.get('message')!r}",
+        flush=True,
+    )
+    if status == 200 and code == 0 and val.get("access_token"):
+        return status, val
+    return status, None
+
+
+def _persist_launcher_session(
+    session_path: str,
+    session: dict[str, Any],
+    caller_detail: str,
+    lang: str,
+    launcher_val: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    cached_member = session.get("member") if isinstance(session.get("member"), dict) else {}
+    member = dict(cached_member)
+    if isinstance(launcher_val.get("member"), dict):
+        member.update(launcher_val["member"])
+    now = int(time.time())
+    expire_in = int(launcher_val.get("expire_in") or 21600)
+    expires_in = int(launcher_val.get("expires_in") or expire_in * 1000)
+    new_rt = str(launcher_val.get("refresh_token") or session.get("refresh_token") or "")
+    new_at = str(launcher_val.get("access_token") or "")
+    gds = build_gds_info(str(member.get("country_cd") or "HK"), lang=lang, member=member)
+
+    session.update(
+        {
+            "caller_detail": caller_detail,
+            "lang": lang,
+            "access_token": new_at,
+            "refresh_token": new_rt,
+            "expire_in": expire_in,
+            "expires_in": expires_in,
+            "expires_at": now + expire_in,
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "member": member,
+            "user": launcher_val.get("user") if isinstance(launcher_val.get("user"), dict) else session.get("user", {}),
+        }
+    )
+    save_session(session_path, session)
+    print(
+        f"[AUTH] 已持久化会话到 {session_path} (member_no={member.get('member_no')}, nickname={member.get('nickname')}, cc={member.get('country_cd')})",
+        flush=True,
+    )
+    return session, gds
+
+
+def ensure_auth_session(
+    session_path: str,
+    force_login: bool = False,
+    login_timeout: int = 300,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """
+    Ensure we have a valid Launcher session (persisted to session_path) and a
+    fresh STOVE_CHAOSZERO GUID game token from /gc/v1.4/check/STOVE_CHAOSZERO.
+    """
+    session = load_session(session_path)
+    caller_detail = get_or_create_caller_detail(session)
+    reg = read_sgup_registry()
+    lang = reg.get("defaultLang") or session.get("lang") or "zh-cn"
+    cached_member = session.get("member") if isinstance(session.get("member"), dict) else {}
+    gds = build_gds_info(str(cached_member.get("country_cd") or "HK"), lang=lang, member=cached_member)
+    now = int(time.time())
+
+    game_val: dict[str, Any] | None = None
+
+    # Fast path: if cached launcher access_token is still well within validity, try gc/check directly first.
+    if (
+        not force_login
+        and session.get("access_token")
+        and int(session.get("expires_at") or 0) - now > 1800
+    ):
+        print("[AUTH] 使用本地有效会话换取游戏令牌...", flush=True)
+        gc_status, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
+        if game_val is None and gc_status == 401:
+            print("[AUTH] 本地 access_token 已失效，尝试静默刷新...", flush=True)
+
+    # Refresh path: use persisted refresh_token if fast path didn't yield a game token
+    if game_val is None and not force_login and session.get("refresh_token"):
+        print("[AUTH] 尝试通过 refresh_token 静默刷新 STOVE 会话...", flush=True)
+        ok, res = refresh_launcher_session(caller_detail, str(session["refresh_token"]), gds)
+        if ok:
+            print(f"[AUTH] 静默刷新成功! access_token={mask_token(str(res.get('access_token', '')))}", flush=True)
+            session, gds = _persist_launcher_session(session_path, session, caller_detail, lang, res)
+            _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
+
+    # Interactive Google OAuth path (first login, --login, or refresh_token expired)
+    if game_val is None:
+        launcher_val = google_browser_login(caller_detail, gds, timeout_sec=login_timeout)
+        print(
+            f"[AUTH] Google 登录成功! access_token={mask_token(str(launcher_val.get('access_token', '')))}",
+            flush=True,
+        )
+        session, gds = _persist_launcher_session(session_path, session, caller_detail, lang, launcher_val)
+        _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
+
+    if game_val is None:
+        raise RuntimeError(f"无法获取 {GAME_ID} 游戏专用令牌 (/gc/v1.4/check/{GAME_ID})")
+
+    user_info = game_val.get("user") if isinstance(game_val.get("user"), dict) else {}
+    print(
+        f"[AUTH] 已获取 {GAME_ID} 游戏令牌: token={mask_token(str(game_val.get('access_token', '')))}, "
+        f"guid={user_info.get('user_id')}",
+        flush=True,
+    )
+    return caller_detail, session, game_val
+
+
+# --- Named Pipe IPC (verified against BaseSDK.dll 3.4.0) ---
+
+def make_packet(packet_id: int, obj: dict[str, Any]) -> bytes:
+    body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    total_len = 4 + len(body)
+    return struct.pack("<HH", total_len, packet_id) + body
+
+
+def read_full_packet(pipe_handle: Any) -> tuple[int, dict[str, Any]]:
+    buf = bytearray()
+    expected_len: int | None = None
+    while True:
+        _, chunk = win32file.ReadFile(pipe_handle, 65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if expected_len is None and len(buf) >= 4:
+            expected_len, _ = struct.unpack_from("<HH", buf, 0)
+        if expected_len is not None and len(buf) >= expected_len:
+            break
+    if len(buf) < 4:
+        raise RuntimeError(f"Short IPC packet ({len(buf)} bytes)")
+    total_len, packet_id = struct.unpack_from("<HH", buf, 0)
+    payload_str = bytes(buf[4:total_len]).decode("utf-8", errors="replace")
+    return packet_id, json.loads(payload_str)
+
+
+def load_rsa_pubkey(pk_str: str):
+    pk_str = pk_str.strip()
+    if "BEGIN" in pk_str:
+        return serialization.load_pem_public_key(pk_str.encode("ascii"))
+    raw = base64.b64decode(pk_str)
+    try:
+        return serialization.load_der_public_key(raw)
+    except Exception:
+        pem = b"-----BEGIN RSA PUBLIC KEY-----\n" + base64.encodebytes(raw) + b"-----END RSA PUBLIC KEY-----\n"
+        return serialization.load_pem_public_key(pem)
+
+
+def aes_cbc_encrypt_hex(aes_key_str: str, plaintext_str: str) -> str:
+    key = aes_key_str.encode("ascii")
+    if len(key) != 32:
+        raise ValueError(f"Expected 32-byte AES key, got {len(key)}")
+    iv = key[:16]
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(plaintext_str.encode("utf-8")) + padder.finalize()
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    enc = cipher.encryptor()
+    ct = enc.update(padded) + enc.finalize()
+    return ct.hex().upper()
+
+
+def build_required_info(caller_detail: str, session: dict[str, Any], tok: dict[str, Any]) -> dict[str, str]:
+    member = dict(session.get("member") or {})
+    if isinstance(tok.get("member"), dict):
+        member.update(tok["member"])
+    user = tok.get("user") if isinstance(tok.get("user"), dict) else (session.get("user") or {})
+
+    lang = str(session.get("lang") or "zh-cn").lower()
+    gds = build_gds_info(str(member.get("country_cd") or "HK"), lang=lang, member=member)
+
+    access_token = str(tok.get("access_token") or session.get("access_token") or "")
+    refresh_token = str(tok.get("refresh_token") or session.get("refresh_token") or "")
+    expire_in = int(tok.get("expire_in") or session.get("expire_in") or 21599)
+    expires_in = int(tok.get("expires_in") or expire_in * 1000)
+
+    member_no = str(member.get("member_no") or "")
+    guid = str(user.get("user_id") or member.get("guid") or member_no)
+    nickname = str(member.get("nickname") or f"User{member_no}")
+    country_cd = str(member.get("country_cd") or gds["nation"])
+    provider_cd = str(member.get("provider_cd") or "GP")
+    account_type = str(member.get("account_type") if member.get("account_type") not in (None, "") else "9")
+    person_verify = "1" if str(member.get("person_verify_yn") or "N").upper() in ("Y", "1", "TRUE") else "0"
+    parent_verify = "1" if str(member.get("parent_verify_yn") or "N").upper() in ("Y", "1", "TRUE") else "0"
+    email_verify = "1" if str(member.get("email_verify_yn") or "Y").upper() in ("Y", "1", "TRUE") else "0"
+    reg_dt = str(member.get("reg_dt") or "")
+    birth_dt = str(member.get("birth_dt") or "")
+
+    return {
+        "caller_id": "STOVE_LAUNCHER",
+        "device_id": caller_detail,
+        "game_id": GAME_ID,
+        "market_game_id": GAME_ID,
+        "env": "live",
+        "game_type": "ONLINE",
+        "heartbeat_interval": "60",
+        "playtime_interval": "60",
+        "playtime_retry_interval": "10",
+        "exit_when_launcher_yn": "n",
+        "ref_session_id": str(uuid.uuid4()),
+        "ref_source_type": "stove_launcher",
+        "uuid": str(uuid.uuid4()),
+        "service_protocol": "https",
+        "studio_game_yn": "N",
+        "dlc_list": "",
+        "gds_isdefault_yn": "N",
+        "gds_nation": str(gds["nation"]),
+        "gds_regulation": str(gds["regulation"]),
+        "gds_timezone": str(gds["timezone"]),
+        "gds_utcoffset": str(gds["utc_offset"]),
+        "language": lang,
+        "gds_language": lang,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expire_in": str(expire_in),
+        "expires_in": str(expires_in),
+        "expire_time": "0",
+        "account_type": account_type,
+        "guid": guid,
+        "provider_cd": provider_cd,
+        "country_cd": country_cd,
+        "member_no": member_no,
+        "member_nickname": nickname,
+        "person_verify_yn": person_verify,
+        "parent_verify_yn": parent_verify,
+        "email_verify_yn": email_verify,
+        "reg_dt": reg_dt,
+        "birth_dt": birth_dt,
+        "streaming_yn": "N",
+    }
+
+
+def run_pipe_server(
+    req_info: dict[str, str],
+    ready_evt: threading.Event,
+    done_evt: threading.Event,
+    result: dict[str, Any],
+) -> None:
+    sa = win32security.SECURITY_ATTRIBUTES()
+    sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        "D:(A;;GA;;;WD)", win32security.SDDL_REVISION_1
+    )
+    try:
+        pipe = win32pipe.CreateNamedPipe(
+            PIPE_NAME,
+            win32pipe.PIPE_ACCESS_DUPLEX,
+            win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
+            win32pipe.PIPE_UNLIMITED_INSTANCES,
+            65536,
+            65536,
+            0,
+            sa,
+        )
+    except pywintypes.error as exc:
+        result["error"] = f"创建 Named Pipe 失败 ({exc})，请确认 STOVE.exe 未运行。"
+        ready_evt.set()
+        done_evt.set()
+        return
+
+    print(f"[IPC] Named Pipe 已就绪: {PIPE_NAME}", flush=True)
+    ready_evt.set()
+    try:
+        win32pipe.ConnectNamedPipe(pipe, None)
+        print("[IPC] 游戏进程已连接!", flush=True)
+        pid, msg = read_full_packet(pipe)
+        if pid != 1000:
+            raise RuntimeError(f"Expected Packet 1000, got {pid}")
+        val = msg.get("value") or {}
+        pk_str = str(val.get("publicKey") or "")
+        client_pid = val.get("processId")
+        pubkey = load_rsa_pubkey(pk_str)
+        print(f"[IPC] 收到 Packet 1000 (client_pid={client_pid}, RSA={pubkey.key_size}bit)", flush=True)
+
+        aes_key = secrets.token_hex(16)
+        aes_inner = json.dumps({"aesKey": aes_key}, separators=(",", ":")).encode("utf-8")
+        rsa_ct_b64 = base64.b64encode(pubkey.encrypt(aes_inner, asym_padding.PKCS1v15())).decode("ascii")
+        pkt2000 = make_packet(2000, {"code": 0, "message": "Success", "value": rsa_ct_b64})
+        win32file.WriteFile(pipe, pkt2000)
+
+        time.sleep(0.05)
+
+        req_json = json.dumps(req_info, separators=(",", ":"), ensure_ascii=False)
+        aes_ct_hex = aes_cbc_encrypt_hex(aes_key, req_json)
+        pkt2001 = make_packet(2001, {"code": 0, "message": "Success", "value": aes_ct_hex})
+        win32file.WriteFile(pipe, pkt2001)
+        print(
+            f"[IPC] 已下发 Packet 2000 + 2001 (member_no={req_info['member_no']}, guid={req_info['guid']}, "
+            f"cc={req_info['country_cd']}, token={mask_token(req_info['access_token'])})",
+            flush=True,
+        )
+        result["handshake_ok"] = True
+        result["client_pid"] = client_pid
+
+        # Keep pipe alive briefly so BaseSDK finishes reading before closing cleanly
+        time.sleep(3.0)
+    except Exception as exc:
+        result["error"] = str(exc)
+        print(f"[IPC] 握手异常: {exc}", flush=True)
+    finally:
+        try:
+            win32pipe.DisconnectNamedPipe(pipe)
+        except Exception:
+            pass
+        try:
+            win32file.CloseHandle(pipe)
+        except Exception:
+            pass
+        done_evt.set()
+
+
+def launch_game(
+    game_root: str,
+    req_info: dict[str, str],
+    pipe_timeout: int = 30,
+    wait_after: float = 0.0,
+) -> int:
+    ucldr = os.path.join(game_root, UCLDR_REL)
+    game_exe = os.path.join(game_root, GAME_EXE_ARG)
+    if not os.path.isfile(ucldr):
+        raise FileNotFoundError(f"找不到游戏启动器: {ucldr}")
+    if not os.path.isfile(game_exe):
+        raise FileNotFoundError(f"找不到游戏主程序: {game_exe}")
+
+    ready_evt = threading.Event()
+    done_evt = threading.Event()
+    result: dict[str, Any] = {}
+
+    srv_thread = threading.Thread(
+        target=run_pipe_server,
+        args=(req_info, ready_evt, done_evt, result),
+        daemon=True,
+    )
+    srv_thread.start()
+    ready_evt.wait(5.0)
+    if result.get("error"):
+        raise RuntimeError(result["error"])
+
+    print(f"[LAUNCH] 正在启动游戏: {ucldr} {GAME_EXE_ARG}", flush=True)
+    # Try to detach cleanly so closing the console/wrapper never terminates the game.
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    breakaway = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+    try:
+        proc = subprocess.Popen([ucldr, GAME_EXE_ARG], cwd=game_root, creationflags=flags | breakaway, close_fds=True)
+    except OSError:
+        proc = subprocess.Popen([ucldr, GAME_EXE_ARG], cwd=game_root, creationflags=flags, close_fds=True)
+    print(f"[LAUNCH] ucldr 已启动 (pid={proc.pid})，等待 BaseSDK IPC 握手...", flush=True)
+
+    if not done_evt.wait(pipe_timeout):
+        raise TimeoutError(f"等待游戏连接 Named Pipe 超时 ({pipe_timeout}s)")
+    if result.get("error"):
+        raise RuntimeError(f"IPC 握手失败: {result['error']}")
+
+    print(
+        f"[OK] 游戏启动并完成 STOVE IPC 认证! (game_pid={result.get('client_pid')})",
+        flush=True,
+    )
+    if wait_after > 0:
+        time.sleep(wait_after)
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Direct launch Chaos Zero Nightmare without STOVE.exe")
+    parser.add_argument("--login", action="store_true", help="Force fresh browser Google login")
+    parser.add_argument("--auth-only", action="store_true", help="Authenticate & save session without launching game")
+    parser.add_argument("--game-root", default=DEFAULT_GAME_ROOT, help=f"Game root directory (default: {DEFAULT_GAME_ROOT})")
+    parser.add_argument("--session-file", default=DEFAULT_SESSION_PATH, help=f"Session cache file (default: {DEFAULT_SESSION_PATH})")
+    parser.add_argument("--login-timeout", type=int, default=300, help="Browser Google login timeout in seconds")
+    parser.add_argument("--pipe-timeout", type=int, default=30, help="Named Pipe handshake timeout in seconds")
+    parser.add_argument("--wait-after", type=float, default=0.0, help="Seconds to wait after IPC handshake before exiting")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        caller_detail, session, tok = ensure_auth_session(
+            session_path=args.session_file,
+            force_login=args.login,
+            login_timeout=args.login_timeout,
+        )
+        req_info = build_required_info(caller_detail, session, tok)
+        if args.auth_only:
+            print(
+                f"[AUTH-ONLY] 认证完成! member_no={req_info['member_no']}, guid={req_info['guid']}, "
+                f"account_type={req_info['account_type']}, cc={req_info['country_cd']}, "
+                f"access_token={mask_token(req_info['access_token'])}",
+                flush=True,
+            )
+            return 0
+        return launch_game(
+            args.game_root,
+            req_info,
+            pipe_timeout=args.pipe_timeout,
+            wait_after=args.wait_after,
+        )
+    except KeyboardInterrupt:
+        print("\n[ABORT] 用户已取消。", flush=True)
+        return 130
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

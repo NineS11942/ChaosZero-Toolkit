@@ -1,0 +1,4043 @@
+/**
+ * Chaos Zero Nightmare — SpeedMod v2 Core (PC & Mobile Unified)
+ * Target: cznlive@1.0.885 (R:198, V8 12.4.254.21 + Cocos2d-x JSB)
+ *
+ * Features:
+ *   1. True Global Speedup (1.0x .. 10.0x, Lobby + Map + Story + UI + Battle, zero N*N double-scaling)
+ *      - Keeps ignore_timescale_scheduler at 1x (0.5s card long-press & tooltips stay intact)
+ *      - Auto-Guard drops back to 1x during Spark / R-Spark / Card Select / Event Select popups & system stops,
+ *        and respects server-forced multi_battle_speed in real-time Co-Op Multiplay
+ *      - Anti-detection hygiene: keeps Xcent TSS heartbeat timers at 1x wall-clock
+ *   2. Mode 1 (方式1: 全局/UI动画跳过 + 战斗攻击去动作直出受击特效与伤害, 完整保留逻辑帧事件)
+ *   3. Mode 2 (方式2: 正常看动画 + 丝滑出牌/出招零卡顿等待, 切入动画不断触不锁牌, 保留服务端回包序)
+ *   4. Draggable Touch/Mouse Floating Pill + Popup Panel (Mobile & PC) + Hotkeys (F8/F9/F10/F11/F12)
+ */
+(function () {
+    'use strict';
+
+    var G = (typeof globalThis !== 'undefined') ? globalThis : (typeof global !== 'undefined' ? global : this);
+    if (G.__CZN_SPEEDMOD_INSTALLED__) return;
+    G.__CZN_SPEEDMOD_INSTALLED__ = true;
+
+    var CFG_KEY = 'czn_speedmod_cfg_v2';
+    var PRESETS = [1, 2, 3, 5];
+    var PANEL_PRESETS = [1, 2, 3, 5, 8];
+
+    // Verified 1.0.885 (R:198) Engine Enum Constants (see speedmod/ARCHITECTURE_AND_PITFALLS.md)
+    var PRESET_STATE_DURING = 3;          // PRESET_COMMAND_STATE.DURING               (animation_node_defines.js:155)
+    var PRESET_STATE_END = 7;             // PRESET_COMMAND_STATE.END                  (animation_node_defines.js:163)
+    var STAGE_UI_NONE = 0;                // STAGE_UI_STATE.NONE                       (battle_defines.js:76)
+    var STAGE_UI_IDLE = 1;                // STAGE_UI_STATE.IDLE                       (battle_defines.js:78)
+    var STAGE_UI_SLIDE_IN = 2;            // STAGE_UI_STATE.SLIDE_IN                   (battle_defines.js:80)
+    var STAGE_UI_SLIDE_OUT = 3;           // STAGE_UI_STATE.SLIDE_OUT                  (battle_defines.js:82)
+    var STAGE_UI_ONLY_TOTAL_DAMAGE = 4;   // STAGE_UI_STATE.ONLY_TOTAL_DAMAGE          (battle_defines.js:84)
+    var STAGE_UI_HIDE = 5;                // STAGE_UI_STATE.HIDE                       (battle_defines.js:86)
+    var SCENE_LAYER_HAND_CARD = 22;       // SceneLayerType._126_HandCard              (layertype_enums.js:51)
+    var SCENE_LAYER_HAND_CARD_EFFECT = 24;// SceneLayerType._128_HandCardEffect        (layertype_enums.js:55)
+    var SETTING_TYPE_HUD = 2;             // ANINODE_SETTING_TYPE.HUD                  (animation_node_structs.js:16)
+    var HUD_REASON_ANIM = 'ANIM_EVENT';
+    var HUD_REASON_CUTIN = 'CUTIN';
+    var SCTAG_TOUCH_EFFECT = 100;         // scTAG.TOUCH_EFFECT_SCHEDULER_TAG          (scheduler.js:19)
+    var SCTAG_POPUP_OVERLAY = 101;        // scTAG.POPUP_OVERLAY_SCHEDULER_TAG         (scheduler.js:17)
+    var SCTAG_LIVEEVENT_BG_FROZEN = 106;  // scTAG.LIVEEVENT_BG_FROZEN_SCHEDULER_TAG   (scheduler.js:31)
+    var SCALED_SC_TAGS = [102, 103, 104, 105]; // STORY, PIECE, TUTORIAL, LIVEEVENT_BG
+
+    var state = {
+        speed: 1.0,
+        mode1: false,      // Mode 1: UI Skip + Battle Attack/Ultimate Action Skip (direct VFX + damage)
+        mode2: false,      // Mode 2: Normal Animations + Smooth Card/Skill Wait Skip
+        t2s: true,         // Auto Traditional-to-Simplified Chinese localization (OpenCC t2s)
+        autoGuard: true,   // Auto 1x protection during Spark / Card Select / Pause popups
+        uiVisible: true,
+        posX: -1,
+        posY: -1,
+        lastPresetStamp: 0,
+        panelOpen: false,
+        guardActive: false,
+        sparkSelectDepth: 0,
+        cardWaitSkipDepth: 0,
+        mode1SkillSkipDepth: 0,
+        enemyEnterSkipDepth: 0,
+        enemyEnterFreezeSuppressDepth: 0,
+        curtainCutinScaleDepth: 0,
+        mainLoaded: false,
+        hooks: {
+            cocosActions: false,
+            cocosScheduler: false,
+            cocosLabels: false,
+            t2s: false,
+            boost: false,
+            scheduler: false,
+            framework: false,
+            actionManager: false,
+            actionObjects: false,
+            drawFx: false,
+            uiLoader: false,
+            effect: false,
+            battleStage: false,
+            battleStageUI: false,
+            battleUnitLayout: false,
+            battleDeckUI: false,
+            entityEnemy: false,
+            entityManager: false,
+            animationNode: false,
+            unitedComponent: false,
+            eventComponent: false,
+            shaderComponent: false,
+            battleDiag: false,
+            previewGuard: false,
+        },
+        hookErrors: [],
+        refs: {
+            Boost: null,
+            AutoSystem: null,
+            SchedulerManager: null,
+            BattleStageInst: null,
+            EntityManager: null,
+            GameResDB: null,
+            TextDict: null,
+            ToolTip: null,
+        }
+    };
+
+    G.__CZN_SPEEDMOD__ = state;
+
+    function recordHookMissing(modName, methodName) {
+        var msg = modName + '.' + methodName;
+        if (state.hookErrors.indexOf(msg) < 0) {
+            state.hookErrors.push(msg);
+        }
+        try { console.warn('[SpeedMod] Missing hook target:', msg); } catch (_) {}
+    }
+
+/* __INJECT_T2S_DICT__ */
+
+    function isChineseLanguageActive() {
+        try {
+            if (G.LocalStorage && typeof G.LocalStorage.getRegion === 'function') {
+                var reg = G.LocalStorage.getRegion();
+                if (reg) return (reg === 'zht' || reg === 'zhs' || reg === 'zh');
+            }
+            if (typeof G._getenv === 'function') {
+                var ul = G._getenv('user.lang', 'zht');
+                if (ul) return (ul === 'zht' || ul === 'zhs' || ul === 'zh');
+            }
+        } catch (_) {}
+        return true;
+    }
+
+    function shouldConvertT2S() {
+        return !!(state.t2s && typeof convertT2S === 'function' && isChineseLanguageActive());
+    }
+
+    G.__CZN_CONVERT_T2S__ = function (s) {
+        return shouldConvertT2S() ? convertT2S(s) : s;
+    };
+
+    // -------------------------------------------------------------------------
+    // Safe Engine Helpers & Native RefID Tracking
+    // -------------------------------------------------------------------------
+    function getRefId(obj) {
+        if (!obj) return null;
+        try {
+            if (typeof G._get_cocos_refid === 'function') {
+                return G._get_cocos_refid(obj);
+            }
+            if (G.yuna && typeof G.yuna.get_cocos_refid === 'function') {
+                return G.yuna.get_cocos_refid(obj);
+            }
+        } catch (_) {}
+        return null;
+    }
+
+    function isValidObj(obj) {
+        if (!obj) return false;
+        try {
+            if (typeof G._get_cocos_refid === 'function') {
+                return G._get_cocos_refid(obj) != null;
+            }
+            if (G.yuna && typeof G.yuna.get_cocos_refid === 'function') {
+                return G.yuna.get_cocos_refid(obj) != null;
+            }
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function getPos(node) {
+        try {
+            var p = node.getPosition();
+            if (Array.isArray(p)) return { x: Number(p[0]) || 0, y: Number(p[1]) || 0 };
+            if (p && typeof p.x === 'number') return { x: p.x, y: p.y };
+            if (typeof node.getPositionX === 'function') return { x: node.getPositionX(), y: node.getPositionY() };
+        } catch (_) {}
+        return { x: 0, y: 0 };
+    }
+
+    function setPos(node, x, y) {
+        try { node.setPosition(x, y); } catch (_) {
+            try { node.setPosition(cc.Vector2 ? cc.Vector2(x, y) : { x: x, y: y }); } catch (__e) {}
+        }
+    }
+
+    function setSize(node, w, h) {
+        try {
+            node.setContentSize(cc.Size ? cc.Size(w, h) : { width: w, height: h });
+        } catch (_) {
+            try { node.setContentSize(w, h); } catch (__e) {}
+        }
+    }
+
+    function getWinSize() {
+        try {
+            var s = cc.Director.getInstance().getWinSize();
+            if (Array.isArray(s)) return { width: s[0] || 1920, height: s[1] || 1080 };
+            if (s && s.width) return { width: s.width, height: s.height };
+        } catch (_) {}
+        return { width: 1920, height: 1080 };
+    }
+
+    function applyParsedPreset(parsed) {
+        if (!parsed || typeof parsed !== 'object') return;
+        if (typeof parsed.speed === 'number' && parsed.speed >= 1 && parsed.speed <= 10) {
+            state.speed = Math.round(parsed.speed * 2) / 2;
+        }
+        if (typeof parsed.mode1 === 'boolean') state.mode1 = parsed.mode1;
+        if (typeof parsed.mode2 === 'boolean') state.mode2 = parsed.mode2;
+        if (typeof parsed.t2s === 'boolean') state.t2s = parsed.t2s;
+        if (typeof parsed.autoGuard === 'boolean') state.autoGuard = parsed.autoGuard;
+        if (typeof parsed.uiVisible === 'boolean') state.uiVisible = parsed.uiVisible;
+    }
+
+    function readExternalPresetObject() {
+        if (G.__CZN_PRESET_OVERRIDE__ && typeof G.__CZN_PRESET_OVERRIDE__ === 'object') {
+            return G.__CZN_PRESET_OVERRIDE__;
+        }
+        try {
+            if (!cc || !cc.FileUtils) return null;
+            var fu = cc.FileUtils.getInstance();
+            if (!fu || typeof fu.getWritablePath !== 'function' || typeof fu.getStringFromFile !== 'function') return null;
+            var wp = fu.getWritablePath() || '';
+            var candidates = [wp + '/../../speedmod_preset.json', wp + '/speedmod_preset.json'];
+            for (var i = 0; i < candidates.length; i++) {
+                var p = candidates[i];
+                if (typeof fu.isFileExist === 'function' && !fu.isFileExist(p)) continue;
+                var txt = fu.getStringFromFile(p);
+                if (txt && txt.trim()) {
+                    return JSON.parse(txt);
+                }
+            }
+        } catch (_) {}
+        return null;
+    }
+
+    function loadConfig() {
+        try {
+            if (cc && cc.UserDefault) {
+                var raw = cc.UserDefault.getInstance().getStringForKey(CFG_KEY, '');
+                if (raw) {
+                    var parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object') {
+                        applyParsedPreset(parsed);
+                        if (typeof parsed.posX === 'number') state.posX = parsed.posX;
+                        if (typeof parsed.posY === 'number') state.posY = parsed.posY;
+                        if (typeof parsed.lastPresetStamp === 'number') state.lastPresetStamp = parsed.lastPresetStamp;
+                    }
+                }
+            }
+        } catch (_) {}
+
+        try {
+            var extPreset = readExternalPresetObject();
+            if (extPreset && typeof extPreset === 'object') {
+                var stamp = Number(extPreset.presetStamp) || 1;
+                if (stamp > state.lastPresetStamp) {
+                    applyParsedPreset(extPreset);
+                    state.lastPresetStamp = stamp;
+                    saveConfig();
+                }
+            }
+        } catch (_) {}
+    }
+
+    function saveConfig() {
+        try {
+            if (!cc || !cc.UserDefault) return;
+            var payload = JSON.stringify({
+                speed: state.speed,
+                mode1: state.mode1,
+                mode2: state.mode2,
+                t2s: state.t2s,
+                autoGuard: state.autoGuard,
+                uiVisible: state.uiVisible,
+                posX: Math.round(state.posX),
+                posY: Math.round(state.posY),
+                lastPresetStamp: state.lastPresetStamp,
+            });
+            var ud = cc.UserDefault.getInstance();
+            ud.setStringForKey(CFG_KEY, payload);
+            if (typeof ud.flush === 'function') ud.flush();
+        } catch (_) {}
+    }
+
+    // -------------------------------------------------------------------------
+    // Protection Guard, Scheduler Exemption & Effective TimeScale Calculation
+    // -------------------------------------------------------------------------
+    var exemptSchedRefIds = new Set();
+    var _rawSetTimeScale = null;
+    var _internalScaleBypass = false;
+
+    function markExemptScheduler(sched) {
+        if (!sched) return;
+        try { sched.__smExempt = true; } catch (_) {}
+        var rid = getRefId(sched);
+        if (rid != null) exemptSchedRefIds.add(rid);
+    }
+
+    function isExemptScheduler(sched) {
+        if (!sched) return false;
+        try {
+            if (sched.__smExempt) return true;
+            var rid = getRefId(sched);
+            if (rid != null && exemptSchedRefIds.has(rid)) return true;
+            if (typeof sched.getTag === 'function') {
+                var tag = sched.getTag();
+                if (tag === SCTAG_TOUCH_EFFECT || tag === SCTAG_POPUP_OVERLAY || tag === SCTAG_LIVEEVENT_BG_FROZEN) return true;
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function isMultiplayForced() {
+        try {
+            var b = state.refs.Boost || G.Boost;
+            if (b && typeof b.isContentForced === 'function' && b.isContentForced()) {
+                return true;
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function setSchedulerScaleRaw(sched, val) {
+        if (!sched || !isValidObj(sched)) return;
+        _internalScaleBypass = true;
+        try {
+            if (_rawSetTimeScale) {
+                _rawSetTimeScale.call(sched, val);
+            } else if (typeof sched.setTimeScale === 'function') {
+                sched.setTimeScale(val);
+            }
+        } catch (_) {
+        } finally {
+            _internalScaleBypass = false;
+        }
+    }
+
+    function installCocosSchedulerHook() {
+        if (state.hooks.cocosScheduler || !G.cc || !cc.Scheduler || !cc.Scheduler.prototype) return;
+        var proto = cc.Scheduler.prototype;
+        if (typeof proto.setTimeScale !== 'function') {
+            recordHookMissing('cc.Scheduler', 'setTimeScale');
+            return;
+        }
+        if (proto.setTimeScale.__smHooked) {
+            state.hooks.cocosScheduler = true;
+            return;
+        }
+        var origSet = proto.setTimeScale;
+        _rawSetTimeScale = origSet;
+
+        var wrappedSet = function (val) {
+            if (_internalScaleBypass || typeof val !== 'number') {
+                return origSet.apply(this, arguments);
+            }
+            if (state.autoGuard && isMultiplayForced()) {
+                return origSet.apply(this, arguments);
+            }
+            if (val === 0) {
+                // Prevent EntityEnemy.enterWithAnimation (entity_enemy.js:373) from freezing a shared
+                // "default" ResourceScheduler while other staggered enemies are playing entrance motions.
+                if (state.enemyEnterFreezeSuppressDepth > 0 && (state.speed > 1.0 || shouldSkipAnimMode1())) {
+                    return;
+                }
+                return origSet.call(this, 0);
+            }
+            if (isExemptScheduler(this)) {
+                return origSet.apply(this, arguments);
+            }
+            if (state.speed > 1.0 && !state.guardActive) {
+                var eff = getEffectiveSpeed();
+                if (val >= 1) {
+                    return origSet.call(this, eff);
+                }
+                if (val > 0 && val < 1) {
+                    return origSet.call(this, shouldSkipAnimMode1() ? eff : (val * eff));
+                }
+            }
+            return origSet.apply(this, arguments);
+        };
+        wrappedSet.__smHooked = true;
+        proto.setTimeScale = wrappedSet;
+        state.hooks.cocosScheduler = true;
+    }
+
+    function computeGuardActive() {
+        if (!state.autoGuard) return false;
+        if (state.sparkSelectDepth > 0) return true;
+        try {
+            var sm = state.refs.SchedulerManager || G.SchedulerManager;
+            if (sm && sm.stop_scheduler_set && sm.stop_scheduler_set.size > 0) {
+                return true;
+            }
+        } catch (_) {}
+        try {
+            var bs = state.refs.BattleStageInst;
+            if (bs && !bs.terminated) {
+                if (bs.deck_ui && bs.deck_ui.select_popup &&
+                    isValidObj(bs.deck_ui.select_popup.root || bs.deck_ui.select_popup)) {
+                    return true;
+                }
+                if (bs.unknownDeckUI && !bs.unknownDeckUI.terminated && isValidObj(bs.unknownDeckUI) &&
+                    (typeof bs.unknownDeckUI.isVisible !== 'function' || bs.unknownDeckUI.isVisible())) {
+                    return true;
+                }
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function isMainReadyForSkip() {
+        if (!state.mainLoaded) return false;
+        if (state.guardActive) return false;
+        if (state.autoGuard && isMultiplayForced()) return false;
+        try {
+            if (G.SceneManager && typeof G.SceneManager.getCurrentSceneName === 'function') {
+                var sname = G.SceneManager.getCurrentSceneName();
+                if (!sname) return false;
+            }
+        } catch (_) {}
+        return true;
+    }
+
+    function shouldSkipAnimMode1() {
+        return state.mode1 && isMainReadyForSkip();
+    }
+
+    function shouldSkipCardWait() {
+        return (state.mode1 || state.mode2) && !state.guardActive && !(state.autoGuard && isMultiplayForced()) && state.mainLoaded;
+    }
+
+    function getEffectiveSpeed() {
+        if (state.guardActive) return 1.0;
+        return state.speed;
+    }
+
+    var _inApplyScale = false;
+    function applyTimeScaleNow() {
+        if (_inApplyScale) return;
+        if (!cc || !cc.Director) return;
+        _inApplyScale = true;
+        try {
+            var guardNow = computeGuardActive();
+            var guardChanged = (guardNow !== state.guardActive);
+            state.guardActive = guardNow;
+
+            // In real-time Co-Op Multiplay with Auto-Guard enabled, let server-forced multi_battle_speed stand
+            if (state.autoGuard && isMultiplayForced()) {
+                if (guardChanged) refreshUI();
+                return;
+            }
+
+            var target = getEffectiveSpeed();
+            var dir = cc.Director.getInstance();
+            if (!dir) return;
+
+            // If user speed is 1.0 and not transitioning out of custom speed, let vanilla Boost manage 1x/2x auto
+            if (state.speed === 1.0 && !state._wasCustomScaled) {
+                if (guardChanged) refreshUI();
+                return;
+            }
+            state._wasCustomScaled = (state.speed > 1.0);
+
+            var mainSched = (typeof dir.getSchedulerByIndex === 'function')
+                ? dir.getSchedulerByIndex(0)
+                : dir.getScheduler();
+            if (mainSched && isValidObj(mainSched) && !isExemptScheduler(mainSched)) {
+                var cur = mainSched.getTimeScale();
+                if (cur !== 0 && Math.abs(cur - target) > 0.001) {
+                    setSchedulerScaleRaw(mainSched, target);
+                }
+            }
+
+            // Active Cocos scheduler if switched by tag (skip exempt tags 100/101/106!)
+            var activeSched = dir.getScheduler ? dir.getScheduler() : null;
+            if (activeSched && activeSched !== mainSched && isValidObj(activeSched) && !isExemptScheduler(activeSched)) {
+                var curAct = activeSched.getTimeScale();
+                if (curAct !== 0 && Math.abs(curAct - target) > 0.001) {
+                    setSchedulerScaleRaw(activeSched, target);
+                }
+            }
+
+            // Scale non-exempt tag schedulers (102 STORY, 103 PIECE, 104 TUTORIAL, 105 LIVEEVENT_BG)
+            if (typeof dir.getSchedulerByTag === 'function') {
+                for (var tIdx = 0; tIdx < SCALED_SC_TAGS.length; tIdx++) {
+                    var tagSched = dir.getSchedulerByTag(SCALED_SC_TAGS[tIdx]);
+                    if (tagSched && isValidObj(tagSched) && !isExemptScheduler(tagSched)) {
+                        var tCur = tagSched.getTimeScale();
+                        if (tCur !== 0 && Math.abs(tCur - target) > 0.001) {
+                            setSchedulerScaleRaw(tagSched, target);
+                        }
+                    }
+                }
+            }
+
+            var sm = state.refs.SchedulerManager || G.SchedulerManager;
+            if (sm) {
+                if (typeof sm.getAllResourceSchedulers === 'function') {
+                    var resList = sm.getAllResourceSchedulers();
+                    if (Array.isArray(resList)) {
+                        for (var i = 0; i < resList.length; i++) {
+                            var rs = resList[i];
+                            if (rs && isValidObj(rs) && !isExemptScheduler(rs)) {
+                                var rCur = rs.getTimeScale();
+                                if (rCur !== 0 && Math.abs(rCur - target) > 0.001) {
+                                    setSchedulerScaleRaw(rs, target);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (typeof sm.getStoryScheduler === 'function') {
+                    var ss = sm.getStoryScheduler();
+                    if (ss && isValidObj(ss) && !isExemptScheduler(ss)) {
+                        var sCur = typeof ss.getTimeScale === 'function' ? ss.getTimeScale() : 1;
+                        if (sCur !== 0 && Math.abs(sCur - target) > 0.001) {
+                            setSchedulerScaleRaw(ss, target);
+                        }
+                    }
+                }
+            }
+
+            if (guardChanged) refreshUI();
+        } catch (_) {
+        } finally {
+            _inApplyScale = false;
+        }
+    }
+
+    function setUserSpeed(spd) {
+        var clamped = Math.max(1.0, Math.min(10.0, Math.round(spd * 2) / 2));
+        var prev = state.speed;
+        state.speed = clamped;
+        if (prev > 1.0 && clamped === 1.0) {
+            // Explicitly restore 1.0x on schedulers once, then invoke Boost.resetToBaseSpeed()
+            // so vanilla 2x (BoostSchedulerState.current_boost_rate) is cleanly re-applied without desync!
+            state._wasCustomScaled = true;
+            applyTimeScaleNow();
+            state._wasCustomScaled = false;
+            try {
+                var b = state.refs.Boost || G.Boost;
+                if (b && typeof b.resetToBaseSpeed === 'function') {
+                    b.resetToBaseSpeed();
+                }
+            } catch (_) {}
+        } else {
+            applyTimeScaleNow();
+        }
+        saveConfig();
+        refreshUI();
+    }
+
+    function cyclePresetSpeed() {
+        var cur = state.speed;
+        var next = PRESETS[1]; // default jump to 2x from 1x
+        for (var i = 0; i < PRESETS.length; i++) {
+            if (Math.abs(cur - PRESETS[i]) < 0.05) {
+                next = PRESETS[(i + 1) % PRESETS.length];
+                break;
+            }
+        }
+        setUserSpeed(next);
+    }
+
+    function toggleMode1() {
+        state.mode1 = !state.mode1;
+        saveConfig();
+        refreshUI();
+    }
+
+    function toggleMode2() {
+        state.mode2 = !state.mode2;
+        saveConfig();
+        refreshUI();
+    }
+
+    function toggleUIVisible() {
+        state.uiVisible = !state.uiVisible;
+        if (!state.uiVisible) state.panelOpen = false;
+        saveConfig();
+        refreshUI();
+    }
+
+    function refreshSceneLabelsT2S(node) {
+        if (!node || !isValidObj(node)) return;
+        try {
+            if (!node.__smIgnoreT2S) {
+                if (typeof node.__smOrigStr === 'string') {
+                    var target = shouldConvertT2S() ? convertT2S(node.__smOrigStr) : node.__smOrigStr;
+                    if (typeof node._smRawSetString === 'function') {
+                        node._smRawSetString(target);
+                    } else if (typeof node.setString === 'function') {
+                        node.setString(target);
+                    }
+                } else if (typeof node.getString === 'function' && typeof node.setString === 'function') {
+                    // Never touch editable input widgets
+                    var isInput = (typeof ccui !== 'undefined') &&
+                        ((ccui.TextField && node instanceof ccui.TextField) || (ccui.EditBox && node instanceof ccui.EditBox));
+                    if (!isInput) {
+                        var curStr = node.getString();
+                        if (typeof curStr === 'string' && curStr.length > 0 && shouldConvertT2S()) {
+                            node.__smOrigStr = curStr;
+                            node.setString(convertT2S(curStr));
+                        }
+                    }
+                }
+            }
+            if (typeof node.getChildren === 'function') {
+                var ch = node.getChildren();
+                if (Array.isArray(ch)) {
+                    for (var i = 0; i < ch.length; i++) {
+                        refreshSceneLabelsT2S(ch[i]);
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+
+    function flushLocalizationCachesAndRefresh() {
+        try {
+            var td = state.refs.TextDict || G.TextDict;
+            if (td && td.text && typeof td.text.clear === 'function') {
+                td.text.clear();
+            }
+        } catch (_) {}
+        try {
+            var rdb = state.refs.GameResDB || G.GameResDB;
+            if (rdb && rdb.getCache && typeof rdb.getCache.get === 'function') {
+                var tMap = rdb.getCache.get('text');
+                if (tMap && typeof tMap.forEach === 'function') {
+                    tMap.forEach(function (row) {
+                        if (row && typeof row.__smOrigText === 'string') {
+                            row.text = shouldConvertT2S() ? convertT2S(row.__smOrigText) : row.__smOrigText;
+                        }
+                    });
+                }
+            }
+        } catch (_) {}
+        try {
+            var tt = state.refs.ToolTip || G.ToolTip;
+            if (tt) {
+                tt._tooltipColorControlMapInitialized = false;
+            }
+        } catch (_) {}
+        try {
+            if (cc && cc.Director) {
+                var sc = cc.Director.getInstance().getRunningScene();
+                if (sc && isValidObj(sc)) {
+                    refreshSceneLabelsT2S(sc);
+                }
+            }
+        } catch (_) {}
+    }
+
+    function toggleT2S() {
+        state.t2s = !state.t2s;
+        saveConfig();
+        flushLocalizationCachesAndRefresh();
+        refreshUI();
+    }
+
+    // -------------------------------------------------------------------------
+    // Cocos2d-x Native Label / UI Text Catch-All Hooks for Auto T2S
+    // (Covers PreTexts on Title/Patcher screen, server JSON strings, and CSB labels)
+    // -------------------------------------------------------------------------
+    function installCocosLabelT2SHooks() {
+        if (state.hooks.cocosLabels || !G.cc) return;
+        var hooked = false;
+
+        function wrapStringSetter(proto, methodName) {
+            if (!proto || typeof proto[methodName] !== 'function' || proto[methodName].__smT2S) return;
+            var orig = proto[methodName];
+            if (!proto._smRawSetString && methodName === 'setString') {
+                proto._smRawSetString = orig;
+            }
+            var wrapped = function (str) {
+                if (!this.__smIgnoreT2S && typeof str === 'string' && str.length > 0) {
+                    this.__smOrigStr = str;
+                    if (shouldConvertT2S()) {
+                        var args = Array.prototype.slice.call(arguments);
+                        args[0] = convertT2S(str);
+                        return orig.apply(this, args);
+                    }
+                }
+                return orig.apply(this, arguments);
+            };
+            wrapped.__smT2S = true;
+            proto[methodName] = wrapped;
+            hooked = true;
+        }
+
+        try {
+            if (cc.Label) {
+                if (cc.Label.prototype) wrapStringSetter(cc.Label.prototype, 'setString');
+                if (typeof cc.Label.createWithTTF === 'function' && !cc.Label.createWithTTF.__smT2S) {
+                    var origCreateTTF = cc.Label.createWithTTF;
+                    var wrappedCreateTTF = function (text) {
+                        var rawText = text;
+                        var args = Array.prototype.slice.call(arguments);
+                        if (typeof text === 'string' && text.length > 0 && shouldConvertT2S()) {
+                            args[0] = convertT2S(text);
+                        }
+                        var lbl = origCreateTTF.apply(this, args);
+                        if (lbl && typeof rawText === 'string') lbl.__smOrigStr = rawText;
+                        return lbl;
+                    };
+                    wrappedCreateTTF.__smT2S = true;
+                    cc.Label.createWithTTF = wrappedCreateTTF;
+                    hooked = true;
+                }
+            }
+            if (typeof ccui !== 'undefined') {
+                if (ccui.Text && ccui.Text.prototype) wrapStringSetter(ccui.Text.prototype, 'setString');
+                if (ccui.Button && ccui.Button.prototype) wrapStringSetter(ccui.Button.prototype, 'setTitleText');
+                if (ccui.RichElementText && typeof ccui.RichElementText.create === 'function' && !ccui.RichElementText.create.__smT2S) {
+                    var origRichCreate = ccui.RichElementText.create;
+                    var wrappedRichCreate = function (tag, color, opacity, text) {
+                        if (typeof text === 'string' && text.length > 0 && shouldConvertT2S()) {
+                            var args = Array.prototype.slice.call(arguments);
+                            args[3] = convertT2S(text);
+                            return origRichCreate.apply(this, args);
+                        }
+                        return origRichCreate.apply(this, arguments);
+                    };
+                    wrappedRichCreate.__smT2S = true;
+                    ccui.RichElementText.create = wrappedRichCreate;
+                    hooked = true;
+                }
+            }
+        } catch (_) {}
+
+        if (hooked) state.hooks.cocosLabels = true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Cocos2d-x Native Action Tween Compression (Mode 1 UI / Out-of-Battle Skip)
+    // -------------------------------------------------------------------------
+    function installCocosActionHooks() {
+        if (state.hooks.cocosActions || !G.cc) return;
+        var actionNames = ['DelayTime', 'FadeIn', 'FadeOut', 'MoveTo', 'MoveBy', 'ScaleTo', 'ScaleBy'];
+        var hookedAny = false;
+        for (var i = 0; i < actionNames.length; i++) {
+            var cls = cc[actionNames[i]];
+            if (cls && typeof cls.create === 'function' && !cls.create.__smHooked) {
+                (function (targetCls) {
+                    var origCreate = targetCls.create;
+                    var wrapped = function (dur) {
+                        if (shouldSkipAnimMode1() && typeof dur === 'number' && dur > 0.016 && dur <= 3.0) {
+                            var args = Array.prototype.slice.call(arguments);
+                            args[0] = 0.01;
+                            return origCreate.apply(this, args);
+                        }
+                        return origCreate.apply(this, arguments);
+                    };
+                    wrapped.__smHooked = true;
+                    targetCls.create = wrapped;
+                    hookedAny = true;
+                })(cls);
+            }
+        }
+        if (hookedAny) state.hooks.cocosActions = true;
+    }
+
+    // -------------------------------------------------------------------------
+    // ES Module Hooks (Installed after ModuleLoader.loadModules() in main.jbin)
+    // -------------------------------------------------------------------------
+    async function loadGameModule(ML, relPath) {
+        var candidates = ['../' + relPath, './' + relPath, relPath];
+        for (var i = 0; i < candidates.length; i++) {
+            try {
+                var mod = await ML.loadModule(candidates[i]);
+                if (mod) return mod;
+            } catch (_) {}
+        }
+        return null;
+    }
+
+    function hookBoostModule(mod) {
+        if (!mod || state.hooks.boost) return;
+        var BoostClass = mod.BoostClass || (mod.Boost && mod.Boost.constructor);
+        var BoostInst = mod.Boost;
+        if (BoostInst) state.refs.Boost = BoostInst;
+        if (!BoostClass || !BoostClass.prototype) {
+            recordHookMissing('Boost', 'prototype');
+            return;
+        }
+        var proto = BoostClass.prototype;
+        var ok = true;
+
+        // 1) Optional legacy server speed-index guard (removed upstream in 1.0.885 protocol/cmd.js & boost.js)
+        var origCheckServer = proto.checkUpdateServerSpeedIdx;
+        if (typeof origCheckServer === 'function') {
+            proto.checkUpdateServerSpeedIdx = async function () {
+                if (state.speed > 1.0) {
+                    this.update_server_speed_idx_time = undefined;
+                    return;
+                }
+                if (typeof this.speed_up_idx === 'number' && (this.speed_up_idx < 0 || this.speed_up_idx > 2)) {
+                    return;
+                }
+                return origCheckServer.apply(this, arguments);
+            };
+        }
+
+        var origUpdateServer = proto.updateServerBoostSpeedIdx;
+        if (typeof origUpdateServer === 'function') {
+            proto.updateServerBoostSpeedIdx = async function () {
+                if (state.speed > 1.0) return;
+                if (typeof this.speed_up_idx === 'number' && (this.speed_up_idx < 0 || this.speed_up_idx > 2)) {
+                    return;
+                }
+                return origUpdateServer.apply(this, arguments);
+            };
+        }
+
+        // 2) Prevent game resets / unboost locks from wiping global custom speed (1.0.885 BoostClass methods)
+        var requiredMethodNames = ['notifySettingsChanged', 'resetToBaseSpeed', 'resetSpeed', 'setCustomTimescale', 'applySpeedSetting'];
+        for (var i = 0; i < requiredMethodNames.length; i++) {
+            (function (mName) {
+                var origFn = proto[mName];
+                if (typeof origFn !== 'function') {
+                    recordHookMissing('Boost', mName);
+                    ok = false;
+                    return;
+                }
+                proto[mName] = function () {
+                    var res = origFn.apply(this, arguments);
+                    if (state.speed > 1.0) {
+                        applyTimeScaleNow();
+                    }
+                    return res;
+                };
+            })(requiredMethodNames[i]);
+        }
+
+        // Optional legacy BoostClass reset methods for backward compatibility
+        var legacyMethodNames = ['resetCustomTimescale', 'resetAllTimescale', 'setEntireTimeScale'];
+        for (var j = 0; j < legacyMethodNames.length; j++) {
+            (function (mName) {
+                var origFn = proto[mName];
+                if (typeof origFn === 'function') {
+                    proto[mName] = function () {
+                        var res = origFn.apply(this, arguments);
+                        if (state.speed > 1.0) {
+                            applyTimeScaleNow();
+                        }
+                        return res;
+                    };
+                }
+            })(legacyMethodNames[j]);
+        }
+
+        var origEscalate = proto.escalateSpeed;
+        if (typeof origEscalate === 'function') {
+            proto.escalateSpeed = async function () {
+                if (state.speed > 1.0 && !(state.autoGuard && isMultiplayForced())) {
+                    applyTimeScaleNow();
+                    return;
+                }
+                return origEscalate.apply(this, arguments);
+            };
+        } else {
+            recordHookMissing('Boost', 'escalateSpeed');
+            ok = false;
+        }
+
+        if (ok) state.hooks.boost = true;
+    }
+
+    function hookSchedulerModule(mod) {
+        if (!mod || state.hooks.scheduler) return;
+        var inst = mod.SchedulerManager || G.SchedulerManager;
+        if (inst) state.refs.SchedulerManager = inst;
+        var cls = mod.SchedulerManagerClass || (inst && inst.constructor);
+        if (!cls || !cls.prototype) {
+            recordHookMissing('SchedulerManager', 'prototype');
+            return;
+        }
+        var proto = cls.prototype;
+        var ok = true;
+
+        // Retroactively exempt any createCCScheduler pool entries created before installAllMainModuleHooks
+        if (inst && Array.isArray(inst.scheduler_pool)) {
+            for (var pIdx = 0; pIdx < inst.scheduler_pool.length; pIdx++) {
+                var entry = inst.scheduler_pool[pIdx];
+                if (entry && entry.scheduler && isValidObj(entry.scheduler)) {
+                    markExemptScheduler(entry.scheduler);
+                    setSchedulerScaleRaw(entry.scheduler, 1);
+                }
+            }
+        }
+
+        // Mark all createCCScheduler instances (IgnoreTimeScale CFX, UI handlers, ListView inertia) exempt at 1x
+        var origCreateCC = proto.createCCScheduler;
+        if (typeof origCreateCC === 'function') {
+            proto.createCCScheduler = function () {
+                var prevBypass = _internalScaleBypass;
+                _internalScaleBypass = true;
+                var sched;
+                try {
+                    sched = origCreateCC.apply(this, arguments);
+                } finally {
+                    _internalScaleBypass = prevBypass;
+                }
+                if (sched) {
+                    markExemptScheduler(sched);
+                    setSchedulerScaleRaw(sched, 1);
+                }
+                return sched;
+            };
+        } else {
+            recordHookMissing('SchedulerManager', 'createCCScheduler');
+            ok = false;
+        }
+
+        var origSwitch = proto.switchCCSchedulerByTag;
+        if (typeof origSwitch === 'function') {
+            proto.switchCCSchedulerByTag = function () {
+                var sched = origSwitch.apply(this, arguments);
+                if (state.speed > 1.0) applyTimeScaleNow();
+                return sched;
+            };
+        } else {
+            recordHookMissing('SchedulerManager', 'switchCCSchedulerByTag');
+            ok = false;
+        }
+
+        var origGetRes = proto.getResourceScheduler;
+        if (typeof origGetRes === 'function') {
+            proto.getResourceScheduler = function () {
+                var resObj = origGetRes.apply(this, arguments);
+                var sched = resObj && resObj.scheduler;
+                if (state.speed > 1.0 && sched && isValidObj(sched) &&
+                    !state.guardActive && !(state.autoGuard && isMultiplayForced()) && !isExemptScheduler(sched)) {
+                    var cur = sched.getTimeScale();
+                    if (cur !== 0) {
+                        setSchedulerScaleRaw(sched, getEffectiveSpeed());
+                    }
+                }
+                return resObj;
+            };
+        } else {
+            recordHookMissing('SchedulerManager', 'getResourceScheduler');
+            ok = false;
+        }
+
+        var origAddRes = proto.addNewResourceScheduler;
+        if (typeof origAddRes === 'function') {
+            proto.addNewResourceScheduler = function () {
+                var sched = origAddRes.apply(this, arguments);
+                if (state.speed > 1.0 && sched && isValidObj(sched) &&
+                    !state.guardActive && !(state.autoGuard && isMultiplayForced()) && !isExemptScheduler(sched)) {
+                    var cur = sched.getTimeScale();
+                    if (cur !== 0) {
+                        setSchedulerScaleRaw(sched, getEffectiveSpeed());
+                    }
+                }
+                return sched;
+            };
+        } else {
+            recordHookMissing('SchedulerManager', 'addNewResourceScheduler');
+            ok = false;
+        }
+
+        // Guard resetAllTimeScale, closeBattlePopup, and 1.0.885 BoostSchedulerState rate transitions
+        // (prevents fractional target.getTimeScale() / oldRate * newRate < 1 slow-motion false positives)
+        var resetMethods = [
+            'resetAllTimeScale',
+            'closeBattlePopup',
+            'applyBoostRate',
+            'restoreBoostRate',
+            'startStoryScheduler',
+            'startDefaultScheduler',
+        ];
+        for (var i = 0; i < resetMethods.length; i++) {
+            (function (mName) {
+                var origFn = proto[mName];
+                if (typeof origFn !== 'function') {
+                    recordHookMissing('SchedulerManager', mName);
+                    ok = false;
+                    return;
+                }
+                proto[mName] = function () {
+                    var res = origFn.apply(this, arguments);
+                    if (state.speed > 1.0) applyTimeScaleNow();
+                    return res;
+                };
+            })(resetMethods[i]);
+        }
+
+        if (ok) state.hooks.scheduler = true;
+    }
+
+    function hookFrameworkModule(mod) {
+        if (!mod || state.hooks.framework) return;
+        var ok = true;
+        var FramworkClass = mod.FramworkClass || (G.Framework && G.Framework.constructor);
+        if (FramworkClass && FramworkClass.prototype && typeof FramworkClass.prototype.doAfterDraw === 'function') {
+            var proto = FramworkClass.prototype;
+
+            // Anti-Detection: Keep Xcent TSS heartbeat timers advancing by unscaled 1x wall-clock dt
+            var origAfterDraw = proto.doAfterDraw;
+            proto.doAfterDraw = function () {
+                var prevTss = this.tss_elapsed || 0;
+                var prevRep2 = this.tss_get_report_data2_elapsed || 0;
+                var res = origAfterDraw.apply(this, arguments);
+                try {
+                    if (state.speed > 1.0 && cc && cc.Director) {
+                        var rawDt = cc.Director.getInstance().getDeltaTime();
+                        if (typeof this.tss_elapsed === 'number' && this.tss_elapsed > prevTss) {
+                            this.tss_elapsed = prevTss + rawDt;
+                        }
+                        if (typeof this.tss_get_report_data2_elapsed === 'number' && this.tss_get_report_data2_elapsed > prevRep2) {
+                            this.tss_get_report_data2_elapsed = prevRep2 + rawDt;
+                        }
+                    }
+                } catch (_) {}
+                return res;
+            };
+        } else {
+            recordHookMissing('Framework', 'doAfterDraw');
+            ok = false;
+        }
+
+        // Scoped timeSleep compression:
+        //   1) Card exhibit / discard waits in Mode 1 & Mode 2 (ms > 1 -> 1ms)
+        //   2) Enemy initial & wave entrance waits in Mode 1 (ms > 1 -> 1ms)
+        //   3) Player / Monster / Mercenary skill tail & camera waits in Mode 1 (ms > 55 -> 1ms,
+        //      preserving FRAME_RATE=16.67ms and 200x timeSleep(50) 10s action-block safety loops!)
+        if (typeof G.timeSleep === 'function') {
+            if (!G.timeSleep.__smHooked) {
+                var origTimeSleep = G.timeSleep;
+                var wrappedTimeSleep = function (ms, owner) {
+                    if (typeof ms === 'number') {
+                        if (state.cardWaitSkipDepth > 0 && shouldSkipCardWait() && ms > 1) {
+                            return origTimeSleep.call(this, 1, owner);
+                        }
+                        if (state.enemyEnterSkipDepth > 0 && shouldSkipAnimMode1() && ms > 1) {
+                            return origTimeSleep.call(this, 1, owner);
+                        }
+                        if (state.mode1SkillSkipDepth > 0 && shouldSkipAnimMode1() && ms > 55) {
+                            return origTimeSleep.call(this, 1, owner);
+                        }
+                    }
+                    return origTimeSleep.apply(this, arguments);
+                };
+                wrappedTimeSleep.__smHooked = true;
+                G.timeSleep = wrappedTimeSleep;
+            }
+        } else {
+            recordHookMissing('globalThis', 'timeSleep');
+            ok = false;
+        }
+
+        if (ok) state.hooks.framework = true;
+    }
+
+    function hookEffectModule(mod) {
+        if (!mod || state.hooks.effect) return;
+        var Effect = mod.Effect;
+        if (!Effect || typeof Effect.playCutin !== 'function') {
+            recordHookMissing('Effect', 'playCutin');
+            return;
+        }
+        var origPlayCutin = Effect.playCutin;
+        Effect.playCutin = function () {
+            // Mode 1: Skip facial/collapse/story WebP cutins without setting LOCK_CUTIN or spawning
+            // full-screen touch-blocking webp_block_widget_widget (callers safely handle undefined via ?.getPlayTime() ?? 0)
+            if (shouldSkipAnimMode1()) {
+                return undefined;
+            }
+            // Let Effect.playCutin schedule its own scaled timeSleep(v1.getPlayTime()) first (effect.js:152)
+            var cutin = origPlayCutin.apply(this, arguments);
+            if (cutin && state.curtainCutinScaleDepth > 0 && !shouldSkipAnimMode1() && getEffectiveSpeed() > 1.0 && !cutin.__smCutinScaled) {
+                cutin.__smCutinScaled = true;
+                if (typeof cutin.getPlayTime === 'function') {
+                    var origGetPlayTime = cutin.getPlayTime;
+                    cutin.getPlayTime = function () {
+                        var rawMs = origGetPlayTime.apply(this, arguments);
+                        var eff = Math.max(1.0, getEffectiveSpeed());
+                        return (typeof rawMs === 'number') ? (rawMs / eff) : rawMs;
+                    };
+                }
+                if (typeof cutin.update === 'function') {
+                    var origCutinUpdate = cutin.update;
+                    cutin.update = function (dt) {
+                        var eff = Math.max(1.0, getEffectiveSpeed());
+                        return origCutinUpdate.call(this, (typeof dt === 'number') ? (dt * eff) : dt);
+                    };
+                }
+            }
+            return cutin;
+        };
+        state.hooks.effect = true;
+    }
+
+    function compressActionDurationTree(act, dur) {
+        if (!act || act.dont_terminate) return;
+        if (typeof act.duration === 'number' && act.duration > 0.02 && act.duration <= 3.0) {
+            act.duration = dur;
+        }
+        // Only traverse Action_TARGET (.changed_target !== undefined), never Action_REPEATFOREVER!
+        if (act.child && act.changed_target !== undefined) {
+            compressActionDurationTree(act.child, dur);
+        }
+        if (Array.isArray(act.childs)) {
+            for (var i = 0; i < act.childs.length; i++) {
+                compressActionDurationTree(act.childs[i], dur);
+            }
+        }
+    }
+
+    function hookActionManagerModule(mod) {
+        if (!mod || state.hooks.actionManager) return;
+        var cls = mod.ActionManagerClass || (mod.ActionManager && mod.ActionManager.constructor);
+        if (!cls || !cls.prototype) {
+            recordHookMissing('ActionManager', 'prototype');
+            return;
+        }
+        var proto = cls.prototype;
+        var ok = true;
+
+        // 1) Fix vanilla N*N double-scaling bug for resource-scheduled ActionBase items
+        var origUpdate = proto.update;
+        if (typeof origUpdate === 'function') {
+            proto.update = function (scaledDt) {
+                var eff = getEffectiveSpeed();
+                if (state.speed > 1.0 && eff > 1.0 && !(state.autoGuard && isMultiplayForced()) && Array.isArray(this.elements)) {
+                    // Temporarily normalize resource scheduler multiplication inside ActionManager.update
+                    var rawDt = 0;
+                    try {
+                        if (cc && cc.Director) {
+                            rawDt = cc.Director.getInstance().getDeltaTime();
+                        }
+                    } catch (_) {}
+                    if (!(typeof rawDt === 'number' && rawDt > 0)) {
+                        rawDt = scaledDt / eff;
+                    }
+                    var now = Date.now();
+                    var wallDt = (now - this.before_time) / 1000;
+                    this.before_time = now;
+                    var snapshot = this.elements.slice();
+                    var dirSched = null;
+                    try { dirSched = cc.Director.getInstance().getScheduler(); } catch (_) {}
+
+                    for (var i = 0; i < snapshot.length; i++) {
+                        var act = snapshot[i];
+                        if (!act || !isValidObj(act.getTarget()) || act.isFinished()) continue;
+                        if (act.scheduler) {
+                            if (act.scheduler !== dirSched) {
+                                var sScale = 1;
+                                try { sScale = act.scheduler.getTimeScale() ?? 1; } catch (_) {}
+                                // Single-scaled: rawDt * sScale (instead of scaledDt * sScale = N*N*rawDt!)
+                                act.update(rawDt * sScale);
+                            } else {
+                                act.update(scaledDt);
+                            }
+                        } else if (act.ignore_timescale) {
+                            act.update(wallDt);
+                        } else {
+                            act.update(scaledDt);
+                        }
+                    }
+
+                    this.elements = this.elements.filter(function (a) {
+                        if (!isValidObj(a.getTarget())) {
+                            if (a.end_delegate != null) a.end_delegate();
+                            if (a.resolve_delegate != null) a.resolve_delegate();
+                            return false;
+                        }
+                        return !a.isFinished();
+                    });
+                    return;
+                }
+                return origUpdate.apply(this, arguments);
+            };
+        } else {
+            recordHookMissing('ActionManager', 'update');
+            ok = false;
+        }
+
+        // 2) Mode 1: Compress non-looping custom UI tweens (including Action_SEQ/SPAWN & slide_in_ui recovery)
+        var origAdd = proto.add;
+        if (typeof origAdd === 'function') {
+            proto.add = function (action, target, key, ignoreTs) {
+                if (shouldSkipAnimMode1() && action && !action.dont_terminate) {
+                    var isSlideInRecovery = (typeof key === 'string' && key.indexOf('slide') >= 0 && key.indexOf('out') < 0);
+                    if (!ignoreTs || isSlideInRecovery) {
+                        compressActionDurationTree(action, 0.015);
+                    }
+                }
+                return origAdd.apply(this, arguments);
+            };
+        } else {
+            recordHookMissing('ActionManager', 'add');
+            ok = false;
+        }
+
+        if (ok) state.hooks.actionManager = true;
+    }
+
+    function hookActionObjectsModule(mod) {
+        if (!mod || state.hooks.actionObjects) return;
+        var BezierMoveTo = mod.Action_BEZIER_MOVETO || G.Action_BEZIER_MOVETO;
+        if (!BezierMoveTo || !BezierMoveTo.prototype || typeof BezierMoveTo.prototype.on_update !== 'function') {
+            recordHookMissing('Action_BEZIER_MOVETO', 'on_update');
+            return;
+        }
+        var origOnUpdate = BezierMoveTo.prototype.on_update;
+        BezierMoveTo.prototype.on_update = function (scaledDt) {
+            // DrawFx.bezierTrail constructs Action_BEZIER_MOVETO(..., true) with fixed_time = true,
+            // which bypasses scaledDt and uses unscaled Director.getDeltaTime() (action_objects.js:1334-1339).
+            if (this.fixed_time && (getEffectiveSpeed() > 1.0 || shouldSkipCardWait())) {
+                this.fixed_time = false;
+                try {
+                    return origOnUpdate.call(this, scaledDt);
+                } finally {
+                    this.fixed_time = true;
+                }
+            }
+            return origOnUpdate.apply(this, arguments);
+        };
+        state.hooks.actionObjects = true;
+    }
+
+    function hookDrawFxModule(mod) {
+        if (!mod || state.hooks.drawFx) return;
+        var DrawFx = mod.DrawFx || G.DrawFx;
+        if (!DrawFx || typeof DrawFx.bezierTrail !== 'function') {
+            recordHookMissing('DrawFx', 'bezierTrail');
+            return;
+        }
+        var origBezierTrail = DrawFx.bezierTrail;
+        DrawFx.bezierTrail = function (arg0) {
+            if (arg0 && typeof arg0 === 'object' && shouldSkipCardWait()) {
+                var opts = Object.assign({}, arg0);
+                if (typeof opts.delay === 'number' && opts.delay > 0.015) {
+                    opts.delay = 0.015;
+                }
+                if (shouldSkipAnimMode1() && typeof opts.duration === 'number' && opts.duration > 0.12) {
+                    opts.duration = 0.12;
+                }
+                // Guard draw_fx.js:111-116: timeSleep(300) + cc.ScaleTo.create(trail_duration - 0.3, to_scale)
+                if (opts.to_scale && typeof opts.duration === 'number' && opts.duration <= 0.35) {
+                    opts.vfx_scale = opts.to_scale;
+                    opts.to_scale = undefined;
+                }
+                var args = Array.prototype.slice.call(arguments);
+                args[0] = opts;
+                return runWithDepth('cardWaitSkipDepth', origBezierTrail, this, args);
+            }
+            return origBezierTrail.apply(this, arguments);
+        };
+        state.hooks.drawFx = true;
+    }
+
+    function hookUILoaderModule(mod) {
+        if (!mod || state.hooks.uiLoader) return;
+        var UILoader = mod.UILoader;
+        if (!UILoader || typeof UILoader.load_timeline !== 'function') {
+            recordHookMissing('UILoader', 'load_timeline');
+            return;
+        }
+
+        var origLoadTimeline = UILoader.load_timeline;
+        UILoader.load_timeline = function () {
+            var tl = origLoadTimeline.apply(this, arguments);
+            if (tl && !tl.__smWrapped) {
+                tl.__smWrapped = true;
+                if (typeof tl.gotoFrameAndPlay === 'function') {
+                    var origGoto = tl.gotoFrameAndPlay;
+                    tl.gotoFrameAndPlay = function (start, end, loop) {
+                        // Only fast-forward non-looping UI transition timelines in Mode 1
+                        var isLoop = false;
+                        if (arguments.length === 2 && typeof end === 'boolean') isLoop = end;
+                        else if (arguments.length >= 3 && typeof loop === 'boolean') isLoop = loop;
+                        if (shouldSkipAnimMode1() && !isLoop && typeof this.setTimeSpeed === 'function') {
+                            try { this.setTimeSpeed(16); } catch (_) {}
+                        }
+                        return origGoto.apply(this, arguments);
+                    };
+                }
+                if (typeof tl.play === 'function') {
+                    var origPlay = tl.play;
+                    tl.play = function (animName, loop) {
+                        if (shouldSkipAnimMode1() && loop === false && typeof this.setTimeSpeed === 'function') {
+                            try { this.setTimeSpeed(16); } catch (_) {}
+                        }
+                        return origPlay.apply(this, arguments);
+                    };
+                }
+            }
+            return tl;
+        };
+
+        state.hooks.uiLoader = true;
+    }
+
+    // Increment state[depthKey] BEFORE invoking fn so synchronous calls prior to the first await
+    // inside async methods (e.g. fatal_end, waveEnter, onAfterEnter, useCardProcess) see depth > 0!
+    function runWithDepth(depthKey, fn, ctx, args) {
+        state[depthKey]++;
+        var res;
+        try {
+            res = fn.apply(ctx, args);
+        } catch (err) {
+            if (state[depthKey] > 0) state[depthKey]--;
+            throw err;
+        }
+        if (res && typeof res.then === 'function') {
+            var dec = function () {
+                if (state[depthKey] > 0) state[depthKey]--;
+            };
+            res.then(dec, dec);
+        } else {
+            if (state[depthKey] > 0) state[depthKey]--;
+        }
+        return res;
+    }
+
+    function isHandCardLayerVisible() {
+        try {
+            if (G.SceneManager && typeof G.SceneManager.getSceneLayer === 'function') {
+                var layer = G.SceneManager.getSceneLayer(SCENE_LAYER_HAND_CARD);
+                if (layer && isValidObj(layer) && typeof layer.isVisible === 'function') {
+                    return !!layer.isVisible();
+                }
+            }
+        } catch (_) {}
+        return true;
+    }
+
+    function shouldSuppressMode1SlideOut(stage, arg0) {
+        if (!shouldSkipAnimMode1() || state.mode1SkillSkipDepth <= 0) return false;
+        if (!stage || stage.terminated || stage.fatal_end) return false;
+        if (arg0 && (arg0.reward_flag || arg0.fatal || arg0.pre_lose)) return false;
+        return true;
+    }
+
+    // Strict guard before releasing raw deck_ui._blocked (NEVER inspect synthetic getter deck_ui.blocked,
+    // which conflates AUTO_LOCKED / BATTLE_EXECUTION_ERROR_LOCKED; battle_deck_ui.js:351-353).
+    function canSafelyReleaseDeckBlock(stage) {
+        if (!stage || stage.terminated || stage.fatal_end || stage.is_game_end ||
+            stage.victory_occurred || stage.victory_occured ||
+            stage.fatal_slide_out || stage.block_slide_in ||
+            stage.execution_error_locked || stage._execution_error_locked) {
+            return false;
+        }
+        var deckUi = stage.deck_ui;
+        if (!deckUi || deckUi.deckUIblock) return false;
+        var logic = stage.logic;
+        if (logic) {
+            if (logic._enemy_turn || logic.enemy_turn ||
+                logic.during_turnover || logic.confirming_turnover || logic.turn_over_result_pending) {
+                return false;
+            }
+            var wt = logic.work_table;
+            if (wt && (wt.game_end || Number(wt.action_tutorial) > 0)) {
+                return false;
+            }
+        }
+        if (deckUi.during_turn_over) return false;
+        var autoSys = state.refs.AutoSystem || G.AutoSystem;
+        if (autoSys && autoSys.during_auto) return false;
+        return true;
+    }
+
+    // Cohesive, idempotent post-process for Mode 1 skill-path / already-IDLE slideIn early returns.
+    // Consolidates BattleStage.finishSlideInTransition invariants + EP skill bar drift sync +
+    // strictly guarded raw deck_ui._blocked release without triggering 500ms slide animations or blink.
+    function runMode1SlideInPostProcess(stage, arg0) {
+        if (!stage || stage.terminated || stage.fatal_end || stage.fatal_slide_out || stage.block_slide_in) {
+            return;
+        }
+        var onlyDmg = !!(arg0 && arg0.only_damage_ui);
+        var beforeStart = !!(arg0 && arg0.is_before_battle_start);
+        var isVictory = !!(stage.victory_occurred || stage.victory_occured);
+        var tutorialLocked = !!(
+            (stage.deck_ui && stage.deck_ui.deckUIblock) ||
+            (stage.logic && stage.logic.work_table && Number(stage.logic.work_table.action_tutorial) > 0)
+        );
+
+        stage.ui_state = STAGE_UI_IDLE;
+
+        // 1. Unit touch unblock (battle_stage.js:15004), respecting tutorial UI lock
+        if (!onlyDmg && !tutorialLocked && stage.unit_layout && typeof stage.unit_layout.setUnitTouchBlock === 'function') {
+            try { stage.unit_layout.setUnitTouchBlock(false); } catch (_) {}
+        }
+
+        // 2. BattleStageUI post-process (battle_stage.js:15006), only when actually faded/hidden (avoid Action_FADEIN 0->255 blink)
+        if (!onlyDmg && !isVictory && stage.stage_ui && isValidObj(stage.stage_ui)) {
+            var hasPopup = !!(stage.deck_ui && stage.deck_ui.select_popup && isValidObj(stage.deck_ui.select_popup.root));
+            if (!hasPopup && typeof stage.stage_ui.slideInPostProcess === 'function') {
+                var needStagePost = !!stage.stage_ui.hideLog;
+                if (!needStagePost && stage.stage_ui.battle_log && stage.stage_ui.battle_log.root &&
+                    isValidObj(stage.stage_ui.battle_log.root) &&
+                    typeof stage.stage_ui.battle_log.root.getOpacity === 'function' &&
+                    stage.stage_ui.battle_log.root.getOpacity() < 255) {
+                    needStagePost = true;
+                }
+                if (!needStagePost && stage.stage_ui.n_card_queue && isValidObj(stage.stage_ui.n_card_queue) &&
+                    typeof stage.stage_ui.n_card_queue.getOpacity === 'function' &&
+                    stage.stage_ui.n_card_queue.getOpacity() < 255) {
+                    needStagePost = true;
+                }
+                if (!needStagePost && stage.stage_ui.monster_card_cfx && isValidObj(stage.stage_ui.monster_card_cfx) &&
+                    typeof stage.stage_ui.monster_card_cfx.isVisible === 'function' &&
+                    !stage.stage_ui.monster_card_cfx.isVisible()) {
+                    needStagePost = true;
+                }
+                if (needStagePost) {
+                    try { stage.stage_ui.slideInPostProcess(); } catch (_) {}
+                }
+            }
+        }
+
+        // 3. Deck UI post-process (battle_stage.js:15008-15010 & battle_deck_ui.js:9763-9773),
+        //    strictly guarding raw `_blocked` release against enemy turn / turnover / game end / tutorial / error / AutoSystem.
+        if (!onlyDmg && stage.deck_ui && isValidObj(stage.deck_ui)) {
+            stage.deck_ui.is_partner_skill = false;
+            if (arg0 == null || arg0.with_deck !== false) {
+                if (stage.card_cfx_root && isValidObj(stage.card_cfx_root) &&
+                    typeof stage.card_cfx_root.setVisible === 'function') {
+                    try { stage.card_cfx_root.setVisible(true); } catch (_) {}
+                }
+                try {
+                    if (G.SceneManager && typeof G.SceneManager.getSceneLayer === 'function') {
+                        var handLayer = G.SceneManager.getSceneLayer(SCENE_LAYER_HAND_CARD);
+                        if (handLayer && isValidObj(handLayer)) handLayer.setVisible(true);
+                        var handFxLayer = G.SceneManager.getSceneLayer(SCENE_LAYER_HAND_CARD_EFFECT);
+                        if (handFxLayer && isValidObj(handFxLayer)) handFxLayer.setVisible(true);
+                    }
+                } catch (_) {}
+            }
+            if (stage.deck_ui._blocked === true && canSafelyReleaseDeckBlock(stage)) {
+                try {
+                    if (typeof stage.deck_ui.setBlockFlag === 'function') {
+                        stage.deck_ui.setBlockFlag(false);
+                    } else {
+                        stage.deck_ui._blocked = false;
+                    }
+                    if (stage.deck_ui.touch_layer_widget && isValidObj(stage.deck_ui.touch_layer_widget) &&
+                        typeof stage.deck_ui.touch_layer_widget.setTouchEnabled === 'function') {
+                        stage.deck_ui.touch_layer_widget.setTouchEnabled(true);
+                    }
+                } catch (_) {}
+            }
+        }
+
+        // 4. Sync EP skill bar when slots drifted from authoritative ep_skill_deck[0..2]
+        //    Guard matches vanilla BattleStageUI.slideIn (`!arg0?.is_before_battle_start`) + skips `only_damage_ui`.
+        if (!beforeStart && !onlyDmg) {
+            try {
+                var epUI = stage.stage_ui && stage.stage_ui.ep_skill;
+                var deck = stage.logic && stage.logic.work_table && stage.logic.work_table.ep_skill_deck;
+                if (epUI && typeof epUI.initData === 'function' && Array.isArray(epUI.slots) && Array.isArray(deck)) {
+                    var epDrifted = false;
+                    for (var si = 0; si < 3; si++) {
+                        var sl = epUI.slots[si];
+                        var dk = deck[si] || null;
+                        var sd = (sl && sl.skill_data) || null;
+                        if (sl && sl.isUsed) {
+                            sl.isUsed = false; // Bypass BattleStageUIEpSkillSlot.setData same-(char_id,cost) early-return (e.g. REUSEABLE)
+                            epDrifted = true;
+                        }
+                        if (!sd !== !dk) {
+                            epDrifted = true;
+                        } else if (sd && dk && (sd.card_id !== dk.card_id || sd.card_res_id !== dk.card_res_id || sd.char_id !== dk.char_id || sd.cost !== dk.cost)) {
+                            epDrifted = true;
+                        }
+                    }
+                    if (epDrifted) {
+                        epUI.initData(deck, true, false, true);
+                    }
+                }
+            } catch (_) {}
+        }
+    }
+
+    function recoverBattleStageVisuals(stage) {
+        if (!stage || stage.terminated || !isValidObj(stage.root_node)) return;
+        try {
+            var em = state.refs.EntityManager || G.EntityManager;
+            if (em && typeof em.allEntityResumeShader === 'function') {
+                em.allEntityResumeShader();
+            }
+
+            var isVictory = !!(stage.victory_occurred || stage.victory_occured);
+            if (stage.map && isValidObj(stage.map) && !stage.fatal_end && !isVictory) {
+                try { stage.map.setVisible(true); } catch (_) {}
+                if (typeof stage.map.fadeInAllLayers === 'function') {
+                    try { stage.map.fadeInAllLayers(0.05); } catch (_) {}
+                }
+            }
+
+            var monsters = stage.monsters || (em && em.monsters);
+            if (Array.isArray(monsters)) {
+                for (var i = 0; i < monsters.length; i++) {
+                    var m = monsters[i];
+                    if (!m || !isValidObj(m)) continue;
+                    var mDead = (typeof m.isDeathState === 'function' && m.isDeathState()) ||
+                                m.client_death || (m.unit && m.unit.client_death);
+                    if (mDead) continue;
+                    if (m._hud_hide_reasons && typeof m._hud_hide_reasons.delete === 'function') {
+                        m._hud_hide_reasons.delete(HUD_REASON_ANIM);
+                        m._hud_hide_reasons.delete(HUD_REASON_CUTIN);
+                        if (m._hud_hide_reasons.size === 0 && typeof m._applyHudVisible === 'function') {
+                            m._applyHudVisible(true);
+                        }
+                    }
+                    if (m.enter_complete !== false && m.render_pivot && isValidObj(m.render_pivot)) {
+                        try { m.render_pivot.setVisible(true); } catch (_) {}
+                    }
+                }
+            }
+
+            var actorLists = [stage.team || (em && em.team)];
+            if (em && typeof em.getGuestActors === 'function') {
+                try {
+                    var guests = em.getGuestActors();
+                    if (Array.isArray(guests) && guests.length > 0) actorLists.push(guests);
+                } catch (_) {}
+            }
+            for (var aIdx = 0; aIdx < actorLists.length; aIdx++) {
+                var team = actorLists[aIdx];
+                if (!Array.isArray(team)) continue;
+                for (var j = 0; j < team.length; j++) {
+                    var c = team[j];
+                    if (!c || !isValidObj(c)) continue;
+                    var cDead = (typeof c.isDeathState === 'function' && c.isDeathState());
+                    if (cDead) continue;
+                    if (c.aninode) {
+                        c.aninode.ignore_timescale_flag = false;
+                    }
+                    if (c.render_pivot && isValidObj(c.render_pivot)) {
+                        try { c.render_pivot.setVisible(true); } catch (_) {}
+                    }
+                    if (typeof c.setVisibleHUD === 'function') {
+                        try {
+                            c.setVisibleHUD(true, HUD_REASON_ANIM);
+                            c.setVisibleHUD(true, HUD_REASON_CUTIN);
+                        } catch (_) {}
+                    }
+                    if (c.unit && c.unit.info && c.unit.info.opacity === 0 && typeof c.changeOpacity === 'function') {
+                        try { c.changeOpacity(255, 0.05); } catch (_) {}
+                    }
+                }
+            }
+
+            // Active non-terminal combat UI self-healing (never interferes with story, victory/fatal/end, error lock, or protected deck block)
+            if (shouldSkipAnimMode1() && state.mode1SkillSkipDepth === 0 &&
+                !stage.fatal_end && !isVictory && !stage.is_game_end &&
+                !(stage.logic && stage.logic.work_table && stage.logic.work_table.game_end) &&
+                !stage.execution_error_locked && !stage._execution_error_locked &&
+                !stage.fatal_slide_out && !stage.block_slide_in &&
+                !(G.StoryManager && G.StoryManager.curr_story) &&
+                !(G.TutorialSceneManager && G.TutorialSceneManager.is_during_force_preset_cinematic)) {
+                var stuckUi = (stage.ui_state === STAGE_UI_ONLY_TOTAL_DAMAGE ||
+                               stage.ui_state === STAGE_UI_HIDE ||
+                               stage.ui_state === STAGE_UI_SLIDE_OUT ||
+                               !isHandCardLayerVisible());
+                if (stuckUi && typeof stage._smOrigSlideIn === 'function') {
+                    stage.__smSlideOutSuppressed = false;
+                    var preserveRawBlock = !!(stage.deck_ui && stage.deck_ui._blocked === true && !canSafelyReleaseDeckBlock(stage));
+                    var healPromise = runWithDepth('cardWaitSkipDepth', stage._smOrigSlideIn, stage, [{ force: true, slide_out_all: true }]);
+                    if (healPromise && typeof healPromise.then === 'function') {
+                        return healPromise.then(function () {
+                            try {
+                                if (preserveRawBlock && !canSafelyReleaseDeckBlock(stage) &&
+                                    stage.deck_ui && typeof stage.deck_ui.setBlockFlag === 'function') {
+                                    stage.deck_ui.setBlockFlag(true);
+                                }
+                            } catch (_) {}
+                        });
+                    }
+                } else if (stage.__smSlideOutSuppressed) {
+                    // Drain any unpaired suppressed slideOut (e.g. skill threw before broadcasting SLIDE_IN_UI)
+                    stage.__smSlideOutSuppressed = false;
+                    runMode1SlideInPostProcess(stage, { slide_out_all: true });
+                }
+            } else if (state.mode1SkillSkipDepth === 0 && stage.__smSlideOutSuppressed) {
+                stage.__smSlideOutSuppressed = false;
+            }
+        } catch (_) {}
+    }
+
+    function hookBattleStageModule(mod) {
+        if (!mod || state.hooks.battleStage) return;
+        var BattleStage = mod.BattleStage;
+        if (!BattleStage || !BattleStage.prototype) {
+            recordHookMissing('BattleStage', 'prototype');
+            return;
+        }
+        var proto = BattleStage.prototype;
+        var ok = true;
+
+        function mustFn(name) {
+            if (typeof proto[name] !== 'function') {
+                recordHookMissing('BattleStage', name);
+                ok = false;
+                return null;
+            }
+            return proto[name];
+        }
+
+        // Track live BattleStage instance & Spark selection popups for Auto-Guard
+        var origProcSpark = mustFn('procActionSelectSpark');
+        if (origProcSpark) {
+            proto.procActionSelectSpark = async function () {
+                state.refs.BattleStageInst = this;
+                state.sparkSelectDepth++;
+                applyTimeScaleNow();
+                try {
+                    return await origProcSpark.apply(this, arguments);
+                } finally {
+                    if (state.sparkSelectDepth > 0) state.sparkSelectDepth--;
+                    applyTimeScaleNow();
+                }
+            };
+        }
+
+        var origProcRSpark = mustFn('procActionSelectRSpark');
+        if (origProcRSpark) {
+            proto.procActionSelectRSpark = async function () {
+                state.refs.BattleStageInst = this;
+                state.sparkSelectDepth++;
+                applyTimeScaleNow();
+                try {
+                    return await origProcRSpark.apply(this, arguments);
+                } finally {
+                    if (state.sparkSelectDepth > 0) state.sparkSelectDepth--;
+                    applyTimeScaleNow();
+                }
+            };
+        }
+
+        // Mode 1 & Mode 2: Strip 550ms + 200ms card exhibit waits
+        var origExhibit = mustFn('procUseSkillExhibit');
+        if (origExhibit) {
+            proto.procUseSkillExhibit = function () {
+                state.refs.BattleStageInst = this;
+                if (!shouldSkipCardWait()) {
+                    return origExhibit.apply(this, arguments);
+                }
+                return runWithDepth('cardWaitSkipDepth', origExhibit, this, arguments);
+            };
+        }
+
+        if (typeof proto.sleepExhibit === 'function') {
+            var origSleepExhibit = proto.sleepExhibit;
+            proto.sleepExhibit = async function () {
+                if (shouldSkipCardWait()) {
+                    return;
+                }
+                return origSleepExhibit.apply(this, arguments);
+            };
+        }
+
+        // Mode 1 & Mode 2: Strip 300ms use-only skill wait
+        var origUseOnly = mustFn('procUseSkillUseOnly');
+        if (origUseOnly) {
+            proto.procUseSkillUseOnly = function (owner, cardId, needWait) {
+                state.refs.BattleStageInst = this;
+                if (shouldSkipCardWait()) {
+                    return origUseOnly.call(this, owner, cardId, false);
+                }
+                return origUseOnly.apply(this, arguments);
+            };
+        }
+
+        // Mode 1 & Mode 2: Cutin WebP must NOT cancel selected card or lock deck touch
+        var origCutinWebp = mustFn('playCutinWebp');
+        if (origCutinWebp) {
+            proto.playCutinWebp = function () {
+                state.refs.BattleStageInst = this;
+                if (shouldSkipCardWait()) {
+                    return;
+                }
+                return origCutinWebp.apply(this, arguments);
+            };
+        }
+
+        // Mode 1 ONLY: Explicitly pair combat-skill slideOut/slideOutInstant suppression with slideIn
+        // so skills keep HUD visible without blindly swallowing non-skill STAGE_UI_NONE slideIns (e.g. Break-In
+        // battle_stage.js:20808-20811, BattleStart L3992, Story L11063) or breaking arg0.force / fatal_slide_out!
+        var origSlideOut = mustFn('slideOut');
+        if (origSlideOut) {
+            proto.slideOut = async function (arg0) {
+                state.refs.BattleStageInst = this;
+                if (shouldSuppressMode1SlideOut(this, arg0)) {
+                    if ((this.ui_state === STAGE_UI_IDLE || this.ui_state === STAGE_UI_NONE ||
+                         this.ui_state === STAGE_UI_SLIDE_IN) && isHandCardLayerVisible()) {
+                        this.__smSlideOutSuppressed = true;
+                    }
+                    return;
+                }
+                this.__smSlideOutSuppressed = false;
+                return origSlideOut.apply(this, arguments);
+            };
+        }
+
+        var origSlideOutInstant = mustFn('slideOutInstant');
+        if (origSlideOutInstant) {
+            proto.slideOutInstant = function (arg0) {
+                state.refs.BattleStageInst = this;
+                if (shouldSuppressMode1SlideOut(this, arg0)) {
+                    if ((this.ui_state === STAGE_UI_IDLE || this.ui_state === STAGE_UI_NONE ||
+                         this.ui_state === STAGE_UI_SLIDE_IN) && isHandCardLayerVisible()) {
+                        this.__smSlideOutSuppressed = true;
+                    }
+                    return;
+                }
+                this.__smSlideOutSuppressed = false;
+                return origSlideOutInstant.apply(this, arguments);
+            };
+        }
+
+        var origSlideIn = mustFn('slideIn');
+        if (origSlideIn) {
+            proto._smOrigSlideIn = origSlideIn;
+            proto.slideIn = async function (arg0) {
+                state.refs.BattleStageInst = this;
+                if (!shouldSkipAnimMode1() || this.fatal_slide_out || this.block_slide_in ||
+                    this.terminated || this.fatal_end) {
+                    this.__smSlideOutSuppressed = false;
+                    return origSlideIn.apply(this, arguments);
+                }
+
+                var inSkill = (state.mode1SkillSkipDepth > 0);
+                var paired = !!this.__smSlideOutSuppressed;
+                var handVis = isHandCardLayerVisible();
+
+                // 1. Never allow { only_damage_ui: true } (battle_stage.js:16341) to trap ui_state in ONLY_TOTAL_DAMAGE(4)
+                //    (which sets deck_ui.setBlockFlag(true) and returns without slideInPostProcess).
+                if (arg0 && arg0.only_damage_ui) {
+                    if (inSkill || (paired && handVis && (this.ui_state === STAGE_UI_IDLE || this.ui_state === STAGE_UI_NONE))) {
+                        // Preserve __smSlideOutSuppressed for the paired full SLIDE_IN_UI (battle_stage.js:16450/16490).
+                        return;
+                    }
+                    this.__smSlideOutSuppressed = false;
+                    var preserveRawBlock = !!(this.deck_ui && this.deck_ui._blocked === true && !canSafelyReleaseDeckBlock(this));
+                    var onlyDmgPromise = runWithDepth('cardWaitSkipDepth', origSlideIn, this, [{ force: true, slide_out_all: true }]);
+                    if (preserveRawBlock && onlyDmgPromise && typeof onlyDmgPromise.then === 'function') {
+                        var selfStage = this;
+                        return onlyDmgPromise.then(function () {
+                            try {
+                                if (!canSafelyReleaseDeckBlock(selfStage) &&
+                                    selfStage.deck_ui && typeof selfStage.deck_ui.setBlockFlag === 'function') {
+                                    selfStage.deck_ui.setBlockFlag(true);
+                                }
+                            } catch (_) {}
+                        });
+                    }
+                    return onlyDmgPromise;
+                }
+
+                // 2. Explicit skill-path / paired-suppression fast exit (includes skill-internal showHandUI { force: true }):
+                //    Non-skill STAGE_UI_NONE calls (e.g. Break-In battle_stage.js:20808-20811) are NEVER swallowed here!
+                if ((inSkill || paired) && handVis &&
+                    (this.ui_state === STAGE_UI_IDLE ||
+                     (paired && (this.ui_state === STAGE_UI_NONE || this.ui_state === STAGE_UI_SLIDE_IN)))) {
+                    this.__smSlideOutSuppressed = false;
+                    runMode1SlideInPostProcess(this, arg0);
+                    return;
+                }
+
+                // 3. Non-skill non-forced slideIn while already IDLE & visible (e.g. action_battle_continue L10019
+                //    or post-wave-switch while UI stayed IDLE): vanilla origSlideIn hits L14951 and no-ops without
+                //    running post-process; consolidate into the same guarded, idempotent PostProcess helper.
+                if (!inSkill && !paired && !(arg0 && arg0.force) &&
+                    this.ui_state === STAGE_UI_IDLE && handVis) {
+                    runMode1SlideInPostProcess(this, arg0);
+                    return;
+                }
+
+                // 4. All genuine slide-ins (Break-In STAGE_UI_NONE, BattleStart, PreBattle, Story,
+                //    HIDE/SLIDE_OUT/ONLY_TOTAL_DAMAGE, and non-skill force:true): run vanilla origSlideIn under cardWaitSkipDepth.
+                this.__smSlideOutSuppressed = false;
+                return runWithDepth('cardWaitSkipDepth', origSlideIn, this, arguments);
+            };
+        }
+
+        // Mode 1 ONLY: Scoped skill skip for Player, Supporter/Partner, Collapse-Recovery, Mercenary & Monster/AI
+        var origPreProcess = mustFn('onUseSkillPreProcess');
+        if (origPreProcess) {
+            proto.onUseSkillPreProcess = function () {
+                state.refs.BattleStageInst = this;
+                if (!shouldSkipAnimMode1()) {
+                    return origPreProcess.apply(this, arguments);
+                }
+                return runWithDepth('mode1SkillSkipDepth', origPreProcess, this, arguments);
+            };
+        }
+
+        var origSupporterPre = mustFn('onSupporterUseSkillPreProcess');
+        if (origSupporterPre) {
+            proto.onSupporterUseSkillPreProcess = function () {
+                state.refs.BattleStageInst = this;
+                if (!shouldSkipAnimMode1()) {
+                    return origSupporterPre.apply(this, arguments);
+                }
+                return runWithDepth('mode1SkillSkipDepth', origSupporterPre, this, arguments);
+            };
+        }
+
+        var origProcSupporter = mustFn('procSupporterCardSkill');
+        if (origProcSupporter) {
+            proto.procSupporterCardSkill = async function () {
+                state.refs.BattleStageInst = this;
+                var wasMode1 = shouldSkipAnimMode1();
+                if (wasMode1) state.mode1SkillSkipDepth++;
+                try {
+                    return await origProcSupporter.apply(this, arguments);
+                } finally {
+                    if (wasMode1) {
+                        if (state.mode1SkillSkipDepth > 0) state.mode1SkillSkipDepth--;
+                        await recoverBattleStageVisuals(this);
+                    }
+                }
+            };
+        }
+
+        var origCollapseRecoveryCard = mustFn('playCollapseRecoveryCardAction');
+        if (origCollapseRecoveryCard) {
+            proto.playCollapseRecoveryCardAction = async function (owner) {
+                state.refs.BattleStageInst = this;
+                var wasMode1 = shouldSkipAnimMode1();
+                if (wasMode1) state.mode1SkillSkipDepth++;
+                try {
+                    return await origCollapseRecoveryCard.apply(this, arguments);
+                } finally {
+                    if (owner && owner.aninode) {
+                        owner.aninode.ignore_timescale_flag = false;
+                    }
+                    if (wasMode1 && state.mode1SkillSkipDepth > 0) {
+                        state.mode1SkillSkipDepth--;
+                    }
+                    if (state.speed > 1.0) applyTimeScaleNow();
+                }
+            };
+        }
+
+        var origCollapsePenaltyCard = mustFn('playCollapsePenaltyCardAction');
+        if (origCollapsePenaltyCard) {
+            proto.playCollapsePenaltyCardAction = async function (owner) {
+                state.refs.BattleStageInst = this;
+                var wasMode1 = shouldSkipAnimMode1();
+                if (wasMode1) state.mode1SkillSkipDepth++;
+                try {
+                    return await origCollapsePenaltyCard.apply(this, arguments);
+                } finally {
+                    if (owner && owner.aninode) {
+                        owner.aninode.ignore_timescale_flag = false;
+                    }
+                    if (wasMode1 && state.mode1SkillSkipDepth > 0) {
+                        state.mode1SkillSkipDepth--;
+                    }
+                    if (state.speed > 1.0) applyTimeScaleNow();
+                }
+            };
+        }
+
+        var origOnUseSkill = mustFn('onUseSkill');
+        if (origOnUseSkill) {
+            proto.onUseSkill = async function () {
+                state.refs.BattleStageInst = this;
+                var wasMode1 = shouldSkipAnimMode1();
+                if (wasMode1) state.mode1SkillSkipDepth++;
+                try {
+                    return await origOnUseSkill.apply(this, arguments);
+                } finally {
+                    if (wasMode1) {
+                        if (state.mode1SkillSkipDepth > 0) state.mode1SkillSkipDepth--;
+                        await recoverBattleStageVisuals(this);
+                    }
+                }
+            };
+        }
+
+        var origCallMercenary = mustFn('callMercenary');
+        if (origCallMercenary) {
+            proto.callMercenary = async function () {
+                state.refs.BattleStageInst = this;
+                var wasMode1 = shouldSkipAnimMode1();
+                if (wasMode1) state.mode1SkillSkipDepth++;
+                try {
+                    return await origCallMercenary.apply(this, arguments);
+                } finally {
+                    if (wasMode1) {
+                        if (state.mode1SkillSkipDepth > 0) state.mode1SkillSkipDepth--;
+                        await recoverBattleStageVisuals(this);
+                    }
+                }
+            };
+        }
+
+        var origOnUseAISkill = mustFn('onUseAISkill');
+        if (origOnUseAISkill) {
+            proto.onUseAISkill = async function (owner) {
+                state.refs.BattleStageInst = this;
+                var wasMode1 = shouldSkipAnimMode1();
+                if (wasMode1) state.mode1SkillSkipDepth++;
+                try {
+                    return await origOnUseAISkill.apply(this, arguments);
+                } finally {
+                    if (wasMode1) {
+                        if (state.mode1SkillSkipDepth > 0) state.mode1SkillSkipDepth--;
+                        // Ensure curr_skill_action_command resets to "none" even when Spine stayed on idle (battle_stage.js:16240)
+                        var realOwner = (owner && owner.master) ? owner.master : owner;
+                        if (realOwner && isValidObj(realOwner) && typeof realOwner.onActionEnd === 'function') {
+                            try { realOwner.onActionEnd(); } catch (_) {}
+                        }
+                        await recoverBattleStageVisuals(this);
+                    }
+                }
+            };
+        }
+
+        // Mode 1 ONLY: Skip close-combat run-up
+        var origReadyClose = mustFn('readyCloseCombat');
+        if (origReadyClose) {
+            proto.readyCloseCombat = async function () {
+                state.refs.BattleStageInst = this;
+                if (shouldSkipAnimMode1()) return;
+                return origReadyClose.apply(this, arguments);
+            };
+        }
+
+        // Mode 1 ONLY: Skip pre-skill windup motion & camera zoom while keeping target assignment
+        var origPlayReady = mustFn('playPlayReadyAction');
+        if (origPlayReady) {
+            proto.playPlayReadyAction = async function (arg0) {
+                state.refs.BattleStageInst = this;
+                if (shouldSkipAnimMode1()) {
+                    if (arg0 && arg0.owner && typeof this.setCurrentActionTargets === 'function') {
+                        this.setCurrentActionTargets(arg0.owner);
+                    }
+                    return;
+                }
+                return origPlayReady.apply(this, arguments);
+            };
+        }
+
+        // Mode 1 ONLY: Skip supporter split-screen camera animation while calling supportProcess
+        var origSupporterCam = mustFn('playSupporterCameraAction');
+        if (origSupporterCam) {
+            proto.playSupporterCameraAction = async function (supporter) {
+                state.refs.BattleStageInst = this;
+                if (shouldSkipAnimMode1()) {
+                    if (supporter && supporter.unit && typeof this.supportProcess === 'function') {
+                        this.supportProcess(supporter.unit.res);
+                    }
+                    return;
+                }
+                return origSupporterCam.apply(this, arguments);
+            };
+        }
+
+        // Mode 1 ONLY: Skip close-combat walk-back & 65ms sleep, directly run doEndMotion
+        var origFinishSkill = mustFn('onFinishUseSkill');
+        if (origFinishSkill) {
+            proto.onFinishUseSkill = async function (arg0) {
+                state.refs.BattleStageInst = this;
+                if (shouldSkipAnimMode1() && arg0) {
+                    if (!this.map) return;
+                    this.doEndMotion(arg0);
+                    if (typeof this.checkBattleEndDirection === 'function') {
+                        this.checkBattleEndDirection();
+                    }
+                    return;
+                }
+                return origFinishSkill.apply(this, arguments);
+            };
+        }
+
+        if (ok) state.hooks.battleStage = true;
+    }
+
+    function hookBattleStageUIModule(mod) {
+        if (!mod || state.hooks.battleStageUI) return;
+        var BattleStageUI = mod.BattleStageUI || G.BattleStageUI;
+        if (!BattleStageUI || !BattleStageUI.prototype || typeof BattleStageUI.prototype.playPenaltyCardEffect !== 'function') {
+            recordHookMissing('BattleStageUI', 'playPenaltyCardEffect');
+            return;
+        }
+        var origPlayPenalty = BattleStageUI.prototype.playPenaltyCardEffect;
+        BattleStageUI.prototype.playPenaltyCardEffect = async function () {
+            // Mode 1: Skip BattleHelper.setBattleTimeScale(0) + 1500ms collapse card showcase (battle_stage_ui.js:2761-2768)
+            if (shouldSkipAnimMode1()) return;
+            return origPlayPenalty.apply(this, arguments);
+        };
+        state.hooks.battleStageUI = true;
+    }
+
+    function hookBattleUnitLayoutModule(mod) {
+        if (!mod || state.hooks.battleUnitLayout) return;
+        var BattleUnitLayout = mod.BattleUnitLayout || G.BattleUnitLayout;
+        if (!BattleUnitLayout || !BattleUnitLayout.prototype) {
+            recordHookMissing('BattleUnitLayout', 'prototype');
+            return;
+        }
+        var proto = BattleUnitLayout.prototype;
+        var ok = true;
+
+        function mustFn(name) {
+            if (typeof proto[name] !== 'function') {
+                recordHookMissing('BattleUnitLayout', name);
+                ok = false;
+                return null;
+            }
+            return proto[name];
+        }
+
+        // Mode 1: Prevent teammate fade-out & un-awaited procTeamCameraStart/Play zoom race (battle_stage.js:13582)
+        var origEnterTeam = mustFn('enterTeamBattleView');
+        if (origEnterTeam) {
+            proto.enterTeamBattleView = function (arg0) {
+                if (shouldSkipAnimMode1()) {
+                    if (arg0) this.main_actor = arg0;
+                    return;
+                }
+                return origEnterTeam.apply(this, arguments);
+            };
+        }
+
+        var origTeamCamStart = mustFn('procTeamCameraStart');
+        if (origTeamCamStart) {
+            proto.procTeamCameraStart = async function () {
+                if (shouldSkipAnimMode1()) return false;
+                return origTeamCamStart.apply(this, arguments);
+            };
+        }
+
+        var origTeamCamPlay = mustFn('procTeamCameraPlay');
+        if (origTeamCamPlay) {
+            proto.procTeamCameraPlay = async function () {
+                if (shouldSkipAnimMode1()) return;
+                return origTeamCamPlay.apply(this, arguments);
+            };
+        }
+
+        // Mode 1: Skip Monster camera focus waits while keeping normal scaled camera in Mode 2 / pure speedup
+        var enemyCamMethods = ['enterEnemyBattleView', 'procEnemyCameraStart', 'procEnemyCameraPlay'];
+        for (var i = 0; i < enemyCamMethods.length; i++) {
+            (function (mName) {
+                var origFn = mustFn(mName);
+                if (!origFn) return;
+                proto[mName] = async function () {
+                    if (shouldSkipAnimMode1()) return;
+                    return origFn.apply(this, arguments);
+                };
+            })(enemyCamMethods[i]);
+        }
+
+        if (ok) state.hooks.battleUnitLayout = true;
+    }
+
+    function hookEntityEnemyModule(mod) {
+        if (!mod || state.hooks.entityEnemy) return;
+        var EntityEnemy = mod.EntityEnemy;
+        if (!EntityEnemy || !EntityEnemy.prototype) {
+            recordHookMissing('EntityEnemy', 'prototype');
+            return;
+        }
+        var proto = EntityEnemy.prototype;
+        var ok = true;
+
+        function mustFn(name) {
+            if (typeof proto[name] !== 'function') {
+                recordHookMissing('EntityEnemy', name);
+                ok = false;
+                return null;
+            }
+            return proto[name];
+        }
+
+        var origEnter = mustFn('enter');
+        if (origEnter) {
+            proto.enter = function () {
+                if (!shouldSkipAnimMode1()) return origEnter.apply(this, arguments);
+                return runWithDepth('enemyEnterSkipDepth', origEnter, this, arguments);
+            };
+        }
+
+        var origWaveEnter = mustFn('waveEnter');
+        if (origWaveEnter) {
+            proto.waveEnter = function () {
+                if (!shouldSkipAnimMode1()) return origWaveEnter.apply(this, arguments);
+                return runWithDepth('enemyEnterSkipDepth', origWaveEnter, this, arguments);
+            };
+        }
+
+        var origEnterAnim = mustFn('enterWithAnimation');
+        if (origEnterAnim) {
+            proto.enterWithAnimation = async function () {
+                var skipNow = shouldSkipAnimMode1();
+                state.enemyEnterFreezeSuppressDepth++;
+                if (skipNow) state.enemyEnterSkipDepth++;
+                try {
+                    if (skipNow) {
+                        return await origEnterAnim.call(this, 0, 0.01);
+                    }
+                    return await origEnterAnim.apply(this, arguments);
+                } finally {
+                    if (skipNow && state.enemyEnterSkipDepth > 0) state.enemyEnterSkipDepth--;
+                    if (state.enemyEnterFreezeSuppressDepth > 0) state.enemyEnterFreezeSuppressDepth--;
+                }
+            };
+        }
+
+        var origAfterEnter = mustFn('onAfterEnter');
+        if (origAfterEnter) {
+            proto.onAfterEnter = function () {
+                if (!shouldSkipAnimMode1()) return origAfterEnter.apply(this, arguments);
+                return runWithDepth('enemyEnterSkipDepth', origAfterEnter, this, arguments);
+            };
+        }
+
+        if (ok) state.hooks.entityEnemy = true;
+    }
+
+    function hookEntityManagerModule(mod) {
+        if (!mod || state.hooks.entityManager) return;
+        var em = mod.EntityManager || G.EntityManager;
+        if (!em || typeof em.allEntityResumeShader !== 'function') {
+            recordHookMissing('EntityManager', 'allEntityResumeShader');
+            return;
+        }
+        state.refs.EntityManager = em;
+        state.hooks.entityManager = true;
+    }
+
+    function hookBattleDeckUIModule(mod) {
+        if (!mod || state.hooks.battleDeckUI) return;
+        var BattleCardDeckUI = mod.BattleCardDeckUI;
+        if (!BattleCardDeckUI || !BattleCardDeckUI.prototype) {
+            recordHookMissing('BattleCardDeckUI', 'prototype');
+            return;
+        }
+        var proto = BattleCardDeckUI.prototype;
+        var ok = true;
+
+        // Mode 1 & Mode 2: Strip 200ms not_throw wait inside onFinishUseCard via its native `args.pause_sleep`
+        // parameter (battle_deck_ui.js:3875, 4039) — avoids mutating `this.runQueuedTask` across the async
+        // `await waitActionQueueTailForCard(id)` boundary and is safe under concurrent queued finishes.
+        // (`useCardProcess` is wrapped independently below.)
+        var origFinishCard = proto.onFinishUseCard;
+        if (typeof origFinishCard === 'function') {
+            proto.onFinishUseCard = function (id, to, args) {
+                if (!shouldSkipCardWait()) {
+                    return origFinishCard.apply(this, arguments);
+                }
+                if (args && args.not_throw) {
+                    var origPauseSleep = args.pause_sleep;
+                    var nextArgs = Object.assign({}, args, {
+                        pause_sleep: function (ms) {
+                            var sleepFn = (typeof origPauseSleep === 'function') ? origPauseSleep : G.timeSleep;
+                            if (typeof sleepFn !== 'function') return Promise.resolve();
+                            if (!shouldSkipCardWait()) return sleepFn.apply(this, arguments);
+                            return runWithDepth('cardWaitSkipDepth', sleepFn, this, arguments);
+                        }
+                    });
+                    return origFinishCard.call(this, id, to, nextArgs);
+                }
+                return origFinishCard.apply(this, arguments);
+            };
+        } else {
+            recordHookMissing('BattleCardDeckUI', 'onFinishUseCard');
+            ok = false;
+        }
+
+        // Mode 1 & Mode 2: Strip 306ms / 45ms / 100ms card discard/exhaust waits inside useCardProcess
+        var origUseCardProc = proto.useCardProcess;
+        if (typeof origUseCardProc === 'function') {
+            proto.useCardProcess = function () {
+                if (!shouldSkipCardWait()) {
+                    return origUseCardProc.apply(this, arguments);
+                }
+                return runWithDepth('cardWaitSkipDepth', origUseCardProc, this, arguments);
+            };
+        } else {
+            recordHookMissing('BattleCardDeckUI', 'useCardProcess');
+            ok = false;
+        }
+
+        // Mode 1 & Mode 2: Compress blue-dot trail waits in moveWithTrail (battle_deck_ui.js:5356-5376)
+        var origMoveWithTrail = proto.moveWithTrail;
+        if (typeof origMoveWithTrail === 'function') {
+            proto.moveWithTrail = function () {
+                if (!shouldSkipCardWait()) {
+                    return origMoveWithTrail.apply(this, arguments);
+                }
+                return runWithDepth('cardWaitSkipDepth', origMoveWithTrail, this, arguments);
+            };
+        } else {
+            recordHookMissing('BattleCardDeckUI', 'moveWithTrail');
+            ok = false;
+        }
+
+        if (ok) state.hooks.battleDeckUI = true;
+    }
+
+    // Helper: Is a command name safe to strip body swing in Mode 1?
+    function isSkippableCombatCommand(cmdName) {
+        if (!cmdName || typeof cmdName !== 'string') return false;
+        var lower = cmdName.toLowerCase();
+        // Keep pure idle loops
+        if (lower.endsWith('idle') && lower.indexOf('_to_') < 0) return false;
+        // Keep death, groggy, summon, enter state transitions intact
+        if (lower.indexOf('death') >= 0) return false;
+        if (lower.indexOf('groggy') >= 0) return false;
+        if (lower.indexOf('summon') >= 0 || lower.indexOf('enter') >= 0) return false;
+        // Outside active skills, keep passive collapse / awaken state transitions intact;
+        // inside active skills (mode1SkillSkipDepth > 0), allow skipping awaken/collapse ultimate skill motions!
+        if (state.mode1SkillSkipDepth === 0) {
+            if (lower.indexOf('collapse') >= 0) return false;
+            if (lower.indexOf('awaken') >= 0) return false;
+        }
+        return true;
+    }
+
+    function tuneMode1EffectToken(tok) {
+        if (!tok) return tok;
+        tok.delay = (typeof tok.delay === 'number' && tok.delay > 0)
+            ? Math.min(16, Math.floor(tok.delay / 80))
+            : 0;
+        tok.ignore_wait_pool = true;
+        tok.wait_until_end = false;
+        if (!tok.loop) {
+            // Prevent b_idle_to_idle -> EffectComponent.skipEffects() (aninode_component_cfx.js:2136)
+            // from killing newly spawned normal skill .cfx 2 frames later!
+            // (EffectComponent.removeAll on death/battle-end ignores ignore_effect_skip, and .cfx auto-removes on finish.)
+            tok.ignore_effect_skip = true;
+            if (typeof tok.duration === 'number' && tok.duration > 120) {
+                tok.duration = 120;
+            }
+        }
+        return tok;
+    }
+
+    function hookUnitedAndAnimationNode(animMod, unitedMod) {
+        if (unitedMod && !state.hooks.unitedComponent) {
+            var UnitedComponent = unitedMod.UnitedComponent;
+            if (!UnitedComponent || !UnitedComponent.prototype) {
+                recordHookMissing('UnitedComponent', 'prototype');
+            } else {
+                var uProto = UnitedComponent.prototype;
+                var uOk = true;
+
+                function mustUFn(name) {
+                    if (typeof uProto[name] !== 'function') {
+                        recordHookMissing('UnitedComponent', name);
+                        uOk = false;
+                        return null;
+                    }
+                    return uProto[name];
+                }
+
+                // Mode 1 & Mode 2: Remove hitstop freeze frames
+                var origStop = mustUFn('stop');
+                if (origStop) {
+                    uProto.stop = async function () {
+                        if (shouldSkipCardWait()) return;
+                        return origStop.apply(this, arguments);
+                    };
+                }
+
+                // Mode 1: Suppress slow-mo & camera shake using exact PRESET_COMMAND_STATE.END (7)
+                var origSlow = mustUFn('slow');
+                if (origSlow) {
+                    uProto.slow = async function (data) {
+                        if (shouldSkipAnimMode1()) {
+                            if (data) data.node_state = PRESET_STATE_END;
+                            return;
+                        }
+                        return origSlow.apply(this, arguments);
+                    };
+                }
+
+                var origShake = mustUFn('shake');
+                if (origShake) {
+                    uProto.shake = function (data) {
+                        if (shouldSkipAnimMode1()) {
+                            if (data) data.node_state = PRESET_STATE_END;
+                            return;
+                        }
+                        return origShake.apply(this, arguments);
+                    };
+                }
+
+                // Mode 1: Fast-complete async Cutin / SecondIllust / WebP / MP4 playback WITHOUT dropping
+                // parent tokens from pending_token (preserving from_guid ON_COMPLETED / ON_START chains!)
+                var fastAsyncMethods = ['playSecondIllust', 'playWebp', 'playMP4'];
+                for (var i = 0; i < fastAsyncMethods.length; i++) {
+                    (function (mName) {
+                        var origFn = mustUFn(mName);
+                        if (!origFn) return;
+                        uProto[mName] = async function () {
+                            if (shouldSkipAnimMode1()) return;
+                            return origFn.apply(this, arguments);
+                        };
+                    })(fastAsyncMethods[i]);
+                }
+
+                var origPlayCutin = mustUFn('playCutin');
+                if (origPlayCutin) {
+                    uProto.playCutin = async function () {
+                        // Early-return before ON_PLAY_CUTIN_BY_COMMAND (same safe exit point as vanilla line 1959)
+                        if (shouldSkipAnimMode1()) return;
+                        state.curtainCutinScaleDepth++;
+                        try {
+                            return await origPlayCutin.apply(this, arguments);
+                        } finally {
+                            if (state.curtainCutinScaleDepth > 0) state.curtainCutinScaleDepth--;
+                        }
+                    };
+                }
+
+                // Mode 1: Tag skippable combat ANI tokens, then bypass playReservedAnimation in playTokenStartState
+                // with duration = -1 so tickUpdate(L248) -> playTokenDuringState(L709) hits END(7) on the same tick!
+                var origAddAni = mustUFn('addAnimationByCommand');
+                if (origAddAni) {
+                    uProto.addAnimationByCommand = function () {
+                        var tok = origAddAni.apply(this, arguments);
+                        if (shouldSkipAnimMode1() && tok && !tok.loop && isSkippableCombatCommand(tok.name)) {
+                            tok.delay = 0;
+                            tok.wait_until_end = false;
+                            tok.__smSkipBody = true;
+                        }
+                        return tok;
+                    };
+                }
+
+                var origPlayStart = mustUFn('playTokenStartState');
+                if (origPlayStart) {
+                    uProto.playTokenStartState = function (data, dt) {
+                        if (shouldSkipAnimMode1() && data) {
+                            var cmd = data.cmd;
+                            if (data.__smSkipBody && cmd === 'ani') {
+                                if (typeof this.getTokensByTypes === 'function') {
+                                    var prevAnis = this.getTokensByTypes(['ani']);
+                                    if (Array.isArray(prevAnis)) {
+                                        for (var k = 0; k < prevAnis.length; k++) {
+                                            if (prevAnis[k] && prevAnis[k] !== data && prevAnis[k].node_state === PRESET_STATE_DURING) {
+                                                prevAnis[k].node_state = PRESET_STATE_END;
+                                            }
+                                        }
+                                    }
+                                }
+                                data.duration = -1;
+                                data.skip_duration = -1;
+                                return false;
+                            }
+
+                            var inSkill = (state.mode1SkillSkipDepth > 0);
+                            var entity = this.owner && this.owner.entity;
+                            var isActorPlayingSkill = !!(entity && entity.is_actor && entity.skill_count > 0);
+
+                            // Fast-end camera path spines (camera_path/*.scsp) & camera motion tokens ONLY during
+                            // active skills (or an actor's in-flight playSkill..finishSkill tail), never during
+                            // non-skill actor cutscenes / stories / encounters / lobby cameras!
+                            if (inSkill || isActorPlayingSkill) {
+                                if (cmd === 'cam_spine' || cmd === 'cam_move' || cmd === 'cam_zoom' ||
+                                    cmd === 'cam_rotate' || cmd === 'cam_track') {
+                                    data.__smFastEnd = true;
+                                    return false;
+                                }
+                            }
+
+                            if (inSkill) {
+                                // Keep actors inside slot_info.node & ground visible; never skip CHANGE_MODEL or BG_ANI(RESET)!
+                                if (cmd === 'node_ani' || cmd === 'move') {
+                                    data.__smFastEnd = true;
+                                    return false;
+                                }
+                                if (cmd === 'bg_ani' && data.type !== 'RESET') {
+                                    data.__smFastEnd = true;
+                                    return false;
+                                }
+                                if (cmd === 'bg_blend' || cmd === 'color_blend') {
+                                    if (typeof data.opacity === 'number' && data.opacity < 1) {
+                                        data.__smFastEnd = true;
+                                        return false;
+                                    }
+                                    data.interval = 0;
+                                } else if (cmd === 'shadow') {
+                                    data.duration = -1;
+                                } else if (cmd === 'control_ani') {
+                                    // Must be 1 (> 0), NEVER 0 (0 enters controlInfiniteAnimation full spine wait at L2334!)
+                                    data.duration = 1;
+                                }
+                            }
+                        }
+                        return origPlayStart.apply(this, arguments);
+                    };
+                }
+
+                var origPlayDuring = mustUFn('playTokenDuringState');
+                if (origPlayDuring) {
+                    uProto.playTokenDuringState = function (data, dt) {
+                        if (data && data.__smFastEnd) {
+                            delete data.__smFastEnd;
+                            data.completed = true;
+                            data.pending = false;
+                            data.node_state = PRESET_STATE_END;
+                            return;
+                        }
+                        return origPlayDuring.apply(this, arguments);
+                    };
+                }
+
+                // Mode 1: Compress HIT / HIT_EX / EXIT delays -> instant damage & target hit VFX!
+                var origAddHit = mustUFn('addHitData');
+                if (origAddHit) {
+                    uProto.addHitData = function (cmdName, hitObj, lastIdx, currIdx, opts) {
+                        var tok = origAddHit.apply(this, arguments);
+                        if (shouldSkipAnimMode1() && tok) {
+                            tok.delay = (typeof currIdx === 'number' ? currIdx : 0) * 16;
+                            tok.motion_delay = 0;
+                        }
+                        return tok;
+                    };
+                }
+
+                var origAddHitEx = mustUFn('addHitExData');
+                if (origAddHitEx) {
+                    uProto.addHitExData = function (cmdName, hitExObj, lastIdx, currIdx, subEvent, reaction) {
+                        var tok = origAddHitEx.apply(this, arguments);
+                        if (shouldSkipAnimMode1() && tok) {
+                            tok.delay = (typeof currIdx === 'number' ? currIdx : 0) * 16;
+                            tok.motion_delay = 0;
+                            if (typeof tok.interval === 'number' && tok.interval > 16) {
+                                tok.interval = 16;
+                            }
+                        }
+                        return tok;
+                    };
+                }
+
+                var origAddExit = mustUFn('addExitEvent');
+                if (origAddExit) {
+                    uProto.addExitEvent = function (cmdName, delay) {
+                        if (shouldSkipAnimMode1()) {
+                            return origAddExit.call(this, cmdName, 24);
+                        }
+                        return origAddExit.apply(this, arguments);
+                    };
+                }
+
+                // Mode 1: Spawn ALL normal skill & hit .cfx effects (compressed delay, non-blocking wait_pool,
+                // protected against b_idle_to_idle -> skipEffects() premature 2-frame kill!)
+                var origAddEff = mustUFn('addEffectData');
+                if (origAddEff) {
+                    uProto.addEffectData = function (data, preset) {
+                        var tok = origAddEff.apply(this, arguments);
+                        if (shouldSkipAnimMode1() && tok && preset && isSkippableCombatCommand(preset.name)) {
+                            tuneMode1EffectToken(tok);
+                        }
+                        return tok;
+                    };
+                }
+
+                var origAddEffCmd = mustUFn('addEffectDataByCommand');
+                if (origAddEffCmd) {
+                    uProto.addEffectDataByCommand = function (data, preset) {
+                        var tok = origAddEffCmd.apply(this, arguments);
+                        if (shouldSkipAnimMode1() && tok && (!preset || !preset.name || isSkippableCombatCommand(preset.name))) {
+                            tuneMode1EffectToken(tok);
+                        }
+                        return tok;
+                    };
+                }
+
+                // Mode 1: Suppress HUD hide events (ANINODE_SETTING_TYPE.HUD === 2, on === false) so monster/team
+                // HUDs never strand 'ANIM_EVENT' in EntityEnemy._hud_hide_reasons
+                var origSetting = mustUFn('setting');
+                if (origSetting) {
+                    uProto.setting = function (arg0) {
+                        if (shouldSkipAnimMode1() && arg0 && arg0.type === SETTING_TYPE_HUD && arg0.on === false) {
+                            return;
+                        }
+                        return origSetting.apply(this, arguments);
+                    };
+                }
+
+                // Mode 1: Suppress map/entity darkening FadeIn while allowing FadeOut recovery
+                var origDim = mustUFn('dim');
+                if (origDim) {
+                    uProto.dim = function (arg0) {
+                        if (shouldSkipAnimMode1() && arg0 && arg0.type === 'FadeIn') {
+                            return;
+                        }
+                        return origDim.apply(this, arguments);
+                    };
+                }
+
+                // Mode 1: Proportionally compress token delays WITHOUT flattening paired tokens onto 0ms
+                // or stripping wait_until_end from ExclusiveTokens!
+                var origAddToken = mustUFn('addToken');
+                if (origAddToken) {
+                    uProto.addToken = function (tok) {
+                        if (shouldSkipAnimMode1() && tok && typeof tok.delay === 'number' && tok.delay > 0) {
+                            var cmd = tok.cmd;
+                            if (cmd === 'awake' || cmd === 'start') {
+                                tok.delay = 0;
+                            } else if (cmd === 'event' || cmd === 'damage') {
+                                tok.delay = tok.from_guid
+                                    ? Math.min(tok.delay, 8)
+                                    : Math.min(16, Math.floor(tok.delay / 80));
+                            } else if (cmd !== 'hit' && cmd !== 'hit_ex' && cmd !== 'exit') {
+                                // Monotonic compression preserves chronological order (e.g. STANDBY_ON < STANDBY_OFF, BG_ANI < RESET)
+                                tok.delay = Math.min(32, 1 + Math.floor(tok.delay / 100));
+                            }
+                        }
+                        return origAddToken.apply(this, arguments);
+                    };
+                }
+
+                if (uOk) state.hooks.unitedComponent = true;
+            }
+        }
+
+        if (animMod && !state.hooks.animationNode) {
+            var AnimationNode = animMod.AnimationNode;
+            if (!AnimationNode || !AnimationNode.prototype || typeof AnimationNode.prototype.waitForCommand !== 'function') {
+                recordHookMissing('AnimationNode', 'waitForCommand');
+            } else {
+                var aProto = AnimationNode.prototype;
+                var origWaitCmd = aProto.waitForCommand;
+                aProto.waitForCommand = async function (preset, args) {
+                    var elapsed = await origWaitCmd.apply(this, arguments);
+                    if (shouldSkipAnimMode1() && this.united_component && Array.isArray(this.united_component.pending_token)) {
+                        var deadline = Date.now() + 500;
+                        while (Date.now() < deadline) {
+                            if (!isValidObj(this)) break;
+                            var pending = this.united_component.pending_token;
+                            var hasCritical = false;
+                            for (var i = 0; i < pending.length; i++) {
+                                var t = pending[i];
+                                if (!t || t.force_end || t.node_state >= PRESET_STATE_END) continue;
+                                var c = t.cmd;
+                                if (c === 'hit' || c === 'hit_ex' || c === 'damage' || c === 'event' || c === 'setting' || c === 'exit') {
+                                    hasCritical = true;
+                                    break;
+                                }
+                            }
+                            if (!hasCritical) break;
+                            if (typeof G.waitForNextFrame === 'function') {
+                                await G.waitForNextFrame();
+                            } else {
+                                break;
+                            }
+                        }
+                        return elapsed;
+                    }
+                    // Fix vanilla wall-clock vs game-time mismatch when speed > 1.0 (animation_node.js:1269, 2778)
+                    var eff = getEffectiveSpeed();
+                    if (eff > 1.0 && typeof elapsed === 'number' && elapsed > 0) {
+                        return Math.round(elapsed * eff);
+                    }
+                    return elapsed;
+                };
+                state.hooks.animationNode = true;
+            }
+        }
+    }
+
+    function hookEventComponentModule(mod) {
+        if (!mod || state.hooks.eventComponent) return;
+        var EventComponent = mod.EventComponent || G.EventComponent;
+        if (!EventComponent || !EventComponent.prototype) {
+            recordHookMissing('EventComponent', 'prototype');
+            return;
+        }
+        var proto = EventComponent.prototype;
+        var ok = true;
+
+        var origFatalEnd = proto.fatal_end;
+        if (typeof origFatalEnd === 'function') {
+            proto.fatal_end = function () {
+                if (!shouldSkipAnimMode1()) {
+                    return origFatalEnd.apply(this, arguments);
+                }
+                return runWithDepth('mode1SkillSkipDepth', origFatalEnd, this, arguments);
+            };
+        } else {
+            recordHookMissing('EventComponent', 'fatal_end');
+            ok = false;
+        }
+
+        var origTrail = proto.trail;
+        if (typeof origTrail === 'function') {
+            proto.trail = function () {
+                if (!shouldSkipCardWait()) {
+                    return origTrail.apply(this, arguments);
+                }
+                return runWithDepth('cardWaitSkipDepth', origTrail, this, arguments);
+            };
+        } else {
+            recordHookMissing('EventComponent', 'trail');
+            ok = false;
+        }
+
+        if (ok) state.hooks.eventComponent = true;
+    }
+
+    function hookShaderComponentModule(mod) {
+        if (!mod || state.hooks.shaderComponent) return;
+        var ShaderComponent = mod.ShaderComponent;
+        if (!ShaderComponent || !ShaderComponent.prototype) {
+            recordHookMissing('ShaderComponent', 'prototype');
+            return;
+        }
+        var proto = ShaderComponent.prototype;
+        var ok = true;
+        // All 10 async screen post-process loop methods (leaving synchronous entity shaders hologram/refract intact!)
+        var ppMethods = [
+            'rgb_shift',
+            'speed_blur',
+            'wave',
+            'radial_rgb_blur',
+            'screen_gray_scale',
+            'screen_blur',
+            'screen_noise',
+            'fatal_glitch',
+            'win_noise',
+            'fatal_text',
+        ];
+        for (var i = 0; i < ppMethods.length; i++) {
+            (function (mName) {
+                var origFn = proto[mName];
+                if (typeof origFn !== 'function') {
+                    recordHookMissing('ShaderComponent', mName);
+                    ok = false;
+                    return;
+                }
+                proto[mName] = async function (tok) {
+                    if (shouldSkipAnimMode1()) {
+                        if (tok) {
+                            tok.pending = false;
+                            tok.node_state = PRESET_STATE_END;
+                        }
+                        return;
+                    }
+                    return origFn.apply(this, arguments);
+                };
+            })(ppMethods[i]);
+        }
+        if (ok) state.hooks.shaderComponent = true;
+    }
+
+    function hookGameResDBInstance(rdb) {
+        if (!rdb) return;
+        state.refs.GameResDB = rdb;
+        var proto = Object.getPrototypeOf(rdb) || rdb;
+        if (proto && typeof proto.get === 'function' && !proto.get.__smT2SHooked) {
+            var origGet = proto.get;
+            var wrappedGet = function (tbl, key) {
+                var res = origGet.apply(this, arguments);
+                if (tbl === 'text' && res && typeof res === 'object' && typeof res.text === 'string') {
+                    if (res.__smOrigText === undefined) {
+                        res.__smOrigText = res.text;
+                    }
+                    res.text = shouldConvertT2S() ? convertT2S(res.__smOrigText) : res.__smOrigText;
+                }
+                return res;
+            };
+            wrappedGet.__smT2SHooked = true;
+            proto.get = wrappedGet;
+            state.hooks.t2s = true;
+        }
+    }
+
+    function hookTextDictInstance(td) {
+        if (!td) return;
+        state.refs.TextDict = td;
+        var proto = Object.getPrototypeOf(td) || td;
+        if (proto && typeof proto.get === 'function' && !proto.get.__smT2SHooked) {
+            var origTDGet = proto.get;
+            var wrappedTDGet = function (key, check) {
+                var out = origTDGet.apply(this, arguments);
+                if (typeof out === 'string' && out.length > 0 && shouldConvertT2S()) {
+                    return convertT2S(out);
+                }
+                return out;
+            };
+            wrappedTDGet.__smT2SHooked = true;
+            proto.get = wrappedTDGet;
+            state.hooks.t2s = true;
+            if (td.text && typeof td.text.clear === 'function') {
+                td.text.clear();
+            }
+        }
+    }
+
+    function setupLocalizationTraps() {
+        if (G.GameResDB) {
+            hookGameResDBInstance(G.GameResDB);
+        } else {
+            var _rdb = undefined;
+            try {
+                Object.defineProperty(G, 'GameResDB', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function () { return _rdb; },
+                    set: function (val) {
+                        _rdb = val;
+                        hookGameResDBInstance(val);
+                    }
+                });
+            } catch (_) {}
+        }
+
+        if (G.TextDict) {
+            hookTextDictInstance(G.TextDict);
+        } else {
+            var _td = undefined;
+            try {
+                Object.defineProperty(G, 'TextDict', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function () { return _td; },
+                    set: function (val) {
+                        _td = val;
+                        hookTextDictInstance(val);
+                    }
+                });
+            } catch (_) {}
+        }
+    }
+
+    function hookLocalizationExtraModules(resdbMod, textdictMod, mailMod, noticeMod, tooltipMod) {
+        if (resdbMod && resdbMod.GameResDB) {
+            hookGameResDBInstance(resdbMod.GameResDB);
+        } else if (G.GameResDB) {
+            hookGameResDBInstance(G.GameResDB);
+        }
+
+        if (textdictMod && textdictMod.TextDict) {
+            hookTextDictInstance(textdictMod.TextDict);
+        } else if (G.TextDict) {
+            hookTextDictInstance(G.TextDict);
+        }
+
+        if (mailMod && mailMod.MailUtil && typeof mailMod.MailUtil.getLocalizedString === 'function' && !mailMod.MailUtil.getLocalizedString.__smT2SHooked) {
+            var origMailLoc = mailMod.MailUtil.getLocalizedString;
+            var wrappedMailLoc = function () {
+                var out = origMailLoc.apply(this, arguments);
+                return (typeof out === 'string' && shouldConvertT2S()) ? convertT2S(out) : out;
+            };
+            wrappedMailLoc.__smT2SHooked = true;
+            mailMod.MailUtil.getLocalizedString = wrappedMailLoc;
+        }
+
+        if (noticeMod && noticeMod.NoticeRollingToast && typeof noticeMod.NoticeRollingToast.getLocalizedText === 'function' && !noticeMod.NoticeRollingToast.getLocalizedText.__smT2SHooked) {
+            var origNoticeLoc = noticeMod.NoticeRollingToast.getLocalizedText;
+            var wrappedNoticeLoc = function () {
+                var out = origNoticeLoc.apply(this, arguments);
+                return (typeof out === 'string' && shouldConvertT2S()) ? convertT2S(out) : out;
+            };
+            wrappedNoticeLoc.__smT2SHooked = true;
+            noticeMod.NoticeRollingToast.getLocalizedText = wrappedNoticeLoc;
+        }
+
+        if (tooltipMod && tooltipMod.ToolTip) {
+            state.refs.ToolTip = tooltipMod.ToolTip;
+        }
+        flushLocalizationCachesAndRefresh();
+    }
+
+    // -------------------------------------------------------------------------
+    // Read-Only Battle / Network / Popup Error Diagnostic Logger
+    // Persists structured JSONL to <writablePath>/battle_error_diag.jsonl (512KB cap)
+    // Zero mutation to gamecore simulation, RNG, network payloads, or UI flow.
+    // -------------------------------------------------------------------------
+    var diagRefs = {
+        ExecutionExchange: null,
+    };
+    var diagState = {
+        recentQueries: [],
+        lastConsoleErrSig: '',
+        lastConsoleErrAt: 0,
+        consoleHooked: false,
+        eventsHooked: false,
+    };
+    var DIAG_MAX_BYTES = 524288;
+    var DIAG_KEEP_BYTES = 262144;
+    var DIAG_RECENT_MAX = 20;
+    var DIAG_CONSOLE_INFO_RE = /\[MismatchDiff\]|\[RenderSync\]|\[ExecutionExchange\]|\[SkillTriggerLoop\]|\[Stage\]\s*restartGame|\[multi_battle_hash_diag\]|waitForActions delayed|waitForPendingActionDisplays|executeOnClient error|mismatch_battle_hash|Network Error/i;
+    var DIAG_CONFIRM_ERR_RE = /mismatch|error|err:|系统|错误|錯誤|异常|異常|同步|不一致|服务器|伺服器|断开|斷開|重连|重連|重新|reload|timeout|超时|超時|fail/i;
+
+    function resolveDiagDir() {
+        var norm = function (p) {
+            return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+        };
+        try {
+            if (G.cc && cc.FileUtils && typeof cc.FileUtils.getInstance === 'function') {
+                var fu = cc.FileUtils.getInstance();
+                if (fu && typeof fu.getWritablePath === 'function') {
+                    var wp = norm(fu.getWritablePath() || '');
+                    if (wp) return wp;
+                }
+            }
+        } catch (_) {}
+        return '';
+    }
+
+    function getDiagLogPath() {
+        var dir = resolveDiagDir();
+        return dir ? (dir + '/battle_error_diag.jsonl') : '';
+    }
+
+    function safeDiagStringify(val, maxLen) {
+        var lim = maxLen || 1200;
+        try {
+            var seen = [];
+            var s = JSON.stringify(val, function (k, v) {
+                if (k === 'previewMap' || k === 'battle_logs' || k === 'client_log') return undefined;
+                if (v && typeof v === 'object') {
+                    if (seen.indexOf(v) >= 0) return '[Circular]';
+                    if (seen.length > 64) return '[Truncated]';
+                    seen.push(v);
+                }
+                return v;
+            });
+            if (typeof s !== 'string') s = String(val);
+            return s.length > lim ? (s.slice(0, lim) + '...(trunc)') : s;
+        } catch (_) {
+            try {
+                var fallback = String(val);
+                return fallback.length > lim ? (fallback.slice(0, lim) + '...(trunc)') : fallback;
+            } catch (__e) {
+                return '[Unserializable]';
+            }
+        }
+    }
+
+    function captureStackTop(skipLines, maxLines) {
+        try {
+            var raw = String((new Error()).stack || '');
+            var lines = raw.split('\n');
+            return lines.slice(skipLines || 2, (skipLines || 2) + (maxLines || 8)).map(function (l) {
+                return l.trim();
+            }).join(' <- ');
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function appendDiagLog(entry) {
+        try {
+            var dir = resolveDiagDir();
+            if (!dir || !G.cc || !cc.FileUtils) return false;
+            var fu = cc.FileUtils.getInstance();
+            if (!fu || typeof fu.writeStringToFile !== 'function') return false;
+            if (typeof fu.isDirectoryExist === 'function' && !fu.isDirectoryExist(dir)) {
+                if (typeof fu.createDirectory === 'function') fu.createDirectory(dir);
+            }
+            var logPath = dir + '/battle_error_diag.jsonl';
+            var prev = '';
+            if (typeof fu.isFileExist !== 'function' || fu.isFileExist(logPath)) {
+                prev = fu.getStringFromFile(logPath) || '';
+            }
+            if (prev.length > DIAG_MAX_BYTES) {
+                var cut = prev.slice(prev.length - DIAG_KEEP_BYTES);
+                var nl = cut.indexOf('\n');
+                prev = (nl >= 0) ? cut.slice(nl + 1) : cut;
+            }
+            var rec = Object.assign({
+                ts: Date.now(),
+                iso: new Date().toISOString(),
+            }, entry || {});
+            return !!fu.writeStringToFile(prev + safeDiagStringify(rec, 4096) + '\n', logPath);
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function summarizeQueryParams(params) {
+        if (!params || typeof params !== 'object') return params;
+        var out = {};
+        var keys = ['cmd', 'turn', 'source_id', 'target_id', 'char_id', 'is_temp_ep_skill', 'option_select', 'auto', 'step', 'battle_hash', 'stage_id', 'battle_id'];
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (params[k] !== undefined) out[k] = params[k];
+        }
+        if (Array.isArray(params.source_ids)) out.source_ids = params.source_ids.slice(0, 8);
+        if (Array.isArray(params.source_indices)) out.source_indices = params.source_indices.slice(0, 8);
+        return out;
+    }
+
+    function snapshotBattleContextReadOnly() {
+        var out = {};
+        try {
+            if (G.SceneManager && typeof G.SceneManager.getCurrentSceneName === 'function') {
+                out.scene = G.SceneManager.getCurrentSceneName();
+            }
+        } catch (_) {}
+        out.speedmod = {
+            speed: state.speed,
+            mode1: state.mode1,
+            mode2: state.mode2,
+            guardActive: state.guardActive,
+            m1Depth: state.mode1SkillSkipDepth,
+            cwDepth: state.cardWaitSkipDepth,
+        };
+        try {
+            var uctx = G.GameUser && G.GameUser.uctx;
+            var wt = (uctx && typeof uctx.getBattleWorktable === 'function') ? uctx.getBattleWorktable() : null;
+            if (wt && wt.battle) {
+                var b = wt.battle;
+                var ua = Array.isArray(b.user_actions) ? b.user_actions : [];
+                var bi = wt.battleInitWorktable && wt.battleInitWorktable.battle_init;
+                out.wt = {
+                    res_id: b.battle_res_id || (bi && bi.battle_res_id) || null,
+                    turn: b.turn,
+                    state: b.current_state,
+                    game_end: !!b.game_end,
+                    game_result: b.game_result,
+                    use_card_count: b.use_card_count,
+                    energy: b.energy,
+                    ep: b.ep,
+                    hash: (typeof wt.getBattleHash === 'function') ? wt.getBattleHash() : null,
+                    ua_len: ua.length,
+                    ua_last3: ua.slice(-3),
+                    ab_len: Array.isArray(b.action_blocks) ? b.action_blocks.length : 0,
+                    seeds: (uctx.random && typeof uctx.random.getSeeds === 'function') ? uctx.random.getSeeds() : null,
+                };
+            }
+        } catch (_) {}
+        try {
+            var stage = state.refs && state.refs.BattleStageInst;
+            if (stage && !stage.terminated) {
+                var lg = stage.logic;
+                out.stage = {
+                    ui_state: stage.ui_state,
+                    exec_err_locked: !!stage.execution_error_locked,
+                    fatal_end: !!stage.fatal_end,
+                    is_game_end: !!stage.is_game_end,
+                    logic_turn: (lg && lg.work_table) ? lg.work_table.turn : null,
+                    logic_state: lg ? lg.curr_logic_state : null,
+                    during_turnover: lg ? !!lg.during_turnover : null,
+                    enemy_turn: lg ? !!lg.enemy_turn : null,
+                    turnover_pending: lg ? !!lg.turn_over_result_pending : null,
+                    token_pool_len: (lg && Array.isArray(lg.token_pool)) ? lg.token_pool.length : null,
+                    logic_ab_len: (lg && lg.work_table && Array.isArray(lg.work_table.action_blocks)) ? lg.work_table.action_blocks.length : null,
+                };
+            }
+        } catch (_) {}
+        try {
+            var EE = diagRefs.ExecutionExchange;
+            if (EE && Array.isArray(EE.pending_server_steps)) {
+                out.pending_optimistic = EE.pending_server_steps.map(function (s) {
+                    return s ? (String(s.context_name) + '.' + String(s.command_name)) : '';
+                });
+            }
+        } catch (_) {}
+        return out;
+    }
+
+    function installConsoleDiagHook() {
+        if (diagState.consoleHooked || typeof console === 'undefined' || !console) return;
+        var formatArgs = function (args) {
+            var parts = [];
+            for (var i = 0; i < args.length; i++) {
+                var a = args[i];
+                if (typeof a === 'string') {
+                    parts.push(a);
+                } else if (a instanceof Error) {
+                    parts.push(String(a.message || a) + (a.stack ? (' | ' + String(a.stack).slice(0, 400)) : ''));
+                } else {
+                    parts.push(safeDiagStringify(a, 500));
+                }
+            }
+            var joined = parts.join(' ');
+            return joined.length > 2000 ? (joined.slice(0, 2000) + '...(trunc)') : joined;
+        };
+
+        if (typeof console.error === 'function' && !console.error.__smDiagHooked) {
+            var origErr = console.error;
+            var wrappedErr = function () {
+                try {
+                    var text = formatArgs(arguments);
+                    var sig = text.slice(0, 120);
+                    var now = Date.now();
+                    if (sig !== diagState.lastConsoleErrSig || (now - diagState.lastConsoleErrAt) >= 2000) {
+                        diagState.lastConsoleErrSig = sig;
+                        diagState.lastConsoleErrAt = now;
+                        var inBattle = !!(state.refs.BattleStageInst && !state.refs.BattleStageInst.terminated);
+                        appendDiagLog({
+                            kind: 'console_error',
+                            text: text,
+                            ctx: (inBattle || DIAG_CONSOLE_INFO_RE.test(text)) ? snapshotBattleContextReadOnly() : { scene: (G.SceneManager && G.SceneManager.getCurrentSceneName ? G.SceneManager.getCurrentSceneName() : '') },
+                        });
+                    }
+                } catch (_) {}
+                return origErr.apply(this, arguments);
+            };
+            wrappedErr.__smDiagHooked = true;
+            console.error = wrappedErr;
+        }
+
+        ['info', 'warn'].forEach(function (lvl) {
+            if (typeof console[lvl] === 'function' && !console[lvl].__smDiagHooked) {
+                var origFn = console[lvl];
+                var wrappedFn = function () {
+                    try {
+                        var text = formatArgs(arguments);
+                        if (DIAG_CONSOLE_INFO_RE.test(text)) {
+                            appendDiagLog({
+                                kind: 'console_diag',
+                                level: lvl,
+                                text: text,
+                                ctx: snapshotBattleContextReadOnly(),
+                            });
+                        }
+                    } catch (_) {}
+                    return origFn.apply(this, arguments);
+                };
+                wrappedFn.__smDiagHooked = true;
+                console[lvl] = wrappedFn;
+            }
+        });
+        diagState.consoleHooked = true;
+    }
+
+    function hookBattleDiagModules(netQueryMod, networkMod, battleLogicMod, confirmPopupMod, stageEventMod, battleEventMod, execExchMod) {
+        if (execExchMod && execExchMod.ExecutionExchange) {
+            diagRefs.ExecutionExchange = execExchMod.ExecutionExchange;
+        }
+        installConsoleDiagHook();
+        var ok = true;
+
+        // 1. NetQueryHandle.prototype.oncomplete (framework/netquery.js:340)
+        var NetQueryHandle = netQueryMod && netQueryMod.NetQueryHandle;
+        if (NetQueryHandle && NetQueryHandle.prototype && typeof NetQueryHandle.prototype.oncomplete === 'function') {
+            if (!NetQueryHandle.prototype.oncomplete.__smDiagHooked) {
+                var origOnComplete = NetQueryHandle.prototype.oncomplete;
+                var wrappedOnComplete = function (resp, isOk) {
+                    try {
+                        var cmd = this.cmd;
+                        var params = this.params;
+                        var subCmd = (params && params.cmd != null) ? String(params.cmd) : '';
+                        var isErr = (!isOk) || (resp && resp.res === 'err');
+                        var entry = {
+                            ts: Date.now(),
+                            qid: this.qid,
+                            seq: this.seqnum,
+                            cmd: cmd,
+                            sub: subCmd,
+                            ok: !!isOk,
+                            res: resp && resp.res,
+                            msg: resp && resp.message,
+                            hash: params && params.battle_hash,
+                        };
+                        if (cmd === 'battle' || cmd === 'multi_battle' || (cmd === 'lobby' && subCmd === 'check_time') || isErr) {
+                            diagState.recentQueries.push(entry);
+                            if (diagState.recentQueries.length > DIAG_RECENT_MAX) {
+                                diagState.recentQueries.shift();
+                            }
+                        }
+                        if (isErr) {
+                            appendDiagLog({
+                                kind: 'net_error',
+                                qid: this.qid,
+                                seq: this.seqnum,
+                                deferrable: !!this.deferrable,
+                                cmd: cmd,
+                                subCmd: subCmd,
+                                isOk: !!isOk,
+                                params: summarizeQueryParams(params),
+                                resp: resp ? {
+                                    res: resp.res,
+                                    message: resp.message,
+                                    type: resp.type,
+                                    cuid: resp.cuid,
+                                    timestamp: resp.timestamp,
+                                    value: resp.value,
+                                } : null,
+                                recentQueries: diagState.recentQueries.slice(-15),
+                                ctx: snapshotBattleContextReadOnly(),
+                            });
+                        }
+                    } catch (_) {}
+                    return origOnComplete.apply(this, arguments);
+                };
+                wrappedOnComplete.__smDiagHooked = true;
+                NetQueryHandle.prototype.oncomplete = wrappedOnComplete;
+            }
+        } else {
+            recordHookMissing('NetQueryHandle', 'oncomplete');
+            ok = false;
+        }
+
+        // 2. Network.showErrorPopup (framework/network.js:1277)
+        var NetworkCls = (networkMod && networkMod.Network) || G.Network;
+        if (NetworkCls && typeof NetworkCls.showErrorPopup === 'function') {
+            if (!NetworkCls.showErrorPopup.__smDiagHooked) {
+                var origShowErrPopup = NetworkCls.showErrorPopup;
+                var wrappedShowErrPopup = function (msgKey) {
+                    try {
+                        var locText = '';
+                        try {
+                            if (typeof G.TEXT === 'function') locText = String(G.TEXT(msgKey, false));
+                        } catch (_) {}
+                        appendDiagLog({
+                            kind: 'network_error_popup',
+                            rawMsg: String(msgKey || ''),
+                            localizedMsg: locText.slice(0, 600),
+                            stack: captureStackTop(2, 8),
+                            recentQueries: diagState.recentQueries.slice(-10),
+                            ctx: snapshotBattleContextReadOnly(),
+                        });
+                    } catch (_) {}
+                    return origShowErrPopup.apply(this, arguments);
+                };
+                wrappedShowErrPopup.__smDiagHooked = true;
+                NetworkCls.showErrorPopup = wrappedShowErrPopup;
+            }
+        } else {
+            recordHookMissing('Network', 'showErrorPopup');
+            ok = false;
+        }
+
+        // 3. BattleLogic.prototype.createRetryPopup (battle_logic.js:2180 — 666-frame watchdog popup)
+        var BattleLogicCls = battleLogicMod && battleLogicMod.BattleLogic;
+        if (BattleLogicCls && BattleLogicCls.prototype && typeof BattleLogicCls.prototype.createRetryPopup === 'function') {
+            if (!BattleLogicCls.prototype.createRetryPopup.__smDiagHooked) {
+                var origCreateRetry = BattleLogicCls.prototype.createRetryPopup;
+                var wrappedCreateRetry = function (resolve, tok) {
+                    try {
+                        var abi = tok && tok.action_battle_info;
+                        appendDiagLog({
+                            kind: 'battle_retry_popup_666',
+                            actionType: abi ? abi.type : null,
+                            actionState: abi ? abi.curr_state : null,
+                            actionInfo: safeDiagStringify(abi, 1000),
+                            tokenPoolLen: Array.isArray(this.token_pool) ? this.token_pool.length : null,
+                            stack: captureStackTop(2, 8),
+                            recentQueries: diagState.recentQueries.slice(-10),
+                            ctx: snapshotBattleContextReadOnly(),
+                        });
+                    } catch (_) {}
+                    return origCreateRetry.apply(this, arguments);
+                };
+                wrappedCreateRetry.__smDiagHooked = true;
+                BattleLogicCls.prototype.createRetryPopup = wrappedCreateRetry;
+            }
+        } else {
+            recordHookMissing('BattleLogic', 'createRetryPopup');
+            ok = false;
+        }
+
+        // 4. ConfirmPopup.show (confirm_popup.js:38 — captures direct error confirm popups outside Network.showErrorPopup)
+        var ConfirmPopupCls = confirmPopupMod && confirmPopupMod.ConfirmPopup;
+        if (ConfirmPopupCls && typeof ConfirmPopupCls.show === 'function') {
+            if (!ConfirmPopupCls.show.__smDiagHooked) {
+                var origConfirmShow = ConfirmPopupCls.show;
+                var wrappedConfirmShow = function (content) {
+                    try {
+                        var txt = String(content || '');
+                        var inBattle = !!(state.refs.BattleStageInst && !state.refs.BattleStageInst.terminated);
+                        if (DIAG_CONFIRM_ERR_RE.test(txt) || (inBattle && txt.length > 0)) {
+                            appendDiagLog({
+                                kind: 'confirm_popup',
+                                content: txt.slice(0, 600),
+                                stack: captureStackTop(2, 8),
+                                recentQueries: diagState.recentQueries.slice(-8),
+                                ctx: snapshotBattleContextReadOnly(),
+                            });
+                        }
+                    } catch (_) {}
+                    return origConfirmShow.apply(this, arguments);
+                };
+                wrappedConfirmShow.__smDiagHooked = true;
+                ConfirmPopupCls.show = wrappedConfirmShow;
+            }
+        } else {
+            recordHookMissing('ConfirmPopup', 'show');
+            ok = false;
+        }
+
+        // 5. Global Event Listeners: ON_EXECUTION_ERROR & ON_BATTLE_SERVER_ERROR
+        var sem = (stageEventMod && stageEventMod.StageEventManager) || G.StageEventManager;
+        var stTypes = stageEventMod && stageEventMod.STAGE_EVENT_TYPE;
+        var bem = battleEventMod && battleEventMod.BattleEventManager;
+        var btTypes = battleEventMod && battleEventMod.BATTLE_EVENT_TYPE;
+        if (sem && typeof sem.addGlobalEventListener === 'function' && stTypes && stTypes.ON_EXECUTION_ERROR &&
+            bem && typeof bem.addGlobalEventListener === 'function' && btTypes && btTypes.ON_BATTLE_SERVER_ERROR) {
+            if (!diagState.eventsHooked) {
+                sem.addGlobalEventListener(stTypes.ON_EXECUTION_ERROR, function (ev) {
+                    try {
+                        var d = (ev && ev.detail) || ev || {};
+                        appendDiagLog({
+                            kind: 'on_execution_error',
+                            error_message: d.error_message || '',
+                            error_stack: String(d.error_stack || '').slice(0, 1200),
+                            params: summarizeQueryParams(d.params),
+                            recentQueries: diagState.recentQueries.slice(-10),
+                            ctx: snapshotBattleContextReadOnly(),
+                        });
+                    } catch (_) {}
+                }, { priority: 1000 });
+                bem.addGlobalEventListener(btTypes.ON_BATTLE_SERVER_ERROR, function () {
+                    try {
+                        appendDiagLog({
+                            kind: 'on_battle_server_error',
+                            recentQueries: diagState.recentQueries.slice(-15),
+                            ctx: snapshotBattleContextReadOnly(),
+                        });
+                    } catch (_) {}
+                }, { priority: 1000 });
+                diagState.eventsHooked = true;
+            }
+        } else {
+            recordHookMissing('EventManagers', 'ON_EXECUTION_ERROR/ON_BATTLE_SERVER_ERROR');
+            ok = false;
+        }
+
+        if (ok) {
+            state.hooks.battleDiag = true;
+            G.__CZN_BATTLE_DIAG__ = {
+                version: 2,
+                getLogPath: getDiagLogPath,
+                getRecentQueries: function () { return diagState.recentQueries.slice(); },
+                snapshot: snapshotBattleContextReadOnly,
+                logCustom: appendDiagLog,
+            };
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1.0.885 DeferredCardPreview / isPreview Leak Prevention & Self-Healing
+    // Guards against worktable.isPreview leaking non-zero (e.g. -2) across
+    // async CardProc.getCardPreview slices, auto-toggle reentrancy, or reload.
+    // -------------------------------------------------------------------------
+    var previewGuardState = {
+        inGetCardPreview: 0,
+        activePromise: null,
+        healedCount: 0,
+        serializedCount: 0,
+    };
+
+    function hookPreviewGuardModules(battleWorktableMod, cardProcMod, deferredPreviewMod, execExchMod) {
+        var BattleWorktable = battleWorktableMod && battleWorktableMod.BattleWorktable;
+        var CardProc = cardProcMod && cardProcMod.CardProc;
+        var DeferredCardPreview = deferredPreviewMod && deferredPreviewMod.DeferredCardPreview;
+        var ExecutionExchange = execExchMod && execExchMod.ExecutionExchange;
+
+        function resolveWtFromUctx(uctx) {
+            if (!uctx) return null;
+            try {
+                if (BattleWorktable && typeof uctx.getWorktableIfExists === 'function') {
+                    return uctx.getWorktableIfExists(BattleWorktable);
+                }
+                if (typeof uctx.getBattleWorktable === 'function') {
+                    return uctx.getBattleWorktable();
+                }
+            } catch (_) {}
+            return null;
+        }
+
+        function healLeakedPreview(wt, where, extra) {
+            if (!wt) return false;
+            var leakedPreview = (wt.isPreview !== 0 && wt.isPreview != null);
+            var leakedTurnEnd = (wt.turnEndHpPreviewing === true);
+            if (!leakedPreview && !leakedTurnEnd) return false;
+            var prevVal = wt.isPreview;
+            var prevTurnEnd = wt.turnEndHpPreviewing;
+            wt.isPreview = 0;
+            wt.turnEndHpPreviewing = false;
+            previewGuardState.healedCount++;
+            try {
+                var rec = {
+                    kind: 'is_preview_leak_healed',
+                    where: where,
+                    prevIsPreview: prevVal,
+                    prevTurnEndHpPreviewing: prevTurnEnd,
+                    healedCount: previewGuardState.healedCount,
+                    ctx: snapshotBattleContextReadOnly(),
+                };
+                if (extra) rec.extra = extra;
+                appendDiagLog(rec);
+            } catch (_) {}
+            return true;
+        }
+
+        function waitActivePreviewSettled(timeoutMs) {
+            var p = previewGuardState.activePromise;
+            if (!p || previewGuardState.inGetCardPreview <= 0) return Promise.resolve();
+            previewGuardState.serializedCount++;
+            return new Promise(function (resolve) {
+                var done = false;
+                var timer = null;
+                function finish() {
+                    if (done) return;
+                    done = true;
+                    if (timer != null) {
+                        try { clearTimeout(timer); } catch (_) {}
+                    }
+                    resolve();
+                }
+                try { timer = setTimeout(finish, timeoutMs || 1500); } catch (_) {}
+                Promise.resolve(p).then(finish, finish);
+            });
+        }
+
+        var ok = true;
+
+        // 1. BattleWorktable.prototype.enter (gamecore/contents/battle_worktable.js:4289)
+        if (BattleWorktable && BattleWorktable.prototype && typeof BattleWorktable.prototype.enter === 'function') {
+            if (!BattleWorktable.prototype.enter.__smPreviewGuardHooked) {
+                var origEnter = BattleWorktable.prototype.enter;
+                var wrappedEnter = async function () {
+                    if (previewGuardState.inGetCardPreview === 0) {
+                        healLeakedPreview(this, 'BattleWorktable.enter.before');
+                    }
+                    try {
+                        return await origEnter.apply(this, arguments);
+                    } finally {
+                        if (previewGuardState.inGetCardPreview === 0) {
+                            healLeakedPreview(this, 'BattleWorktable.enter.after');
+                        }
+                    }
+                };
+                wrappedEnter.__smPreviewGuardHooked = true;
+                BattleWorktable.prototype.enter = wrappedEnter;
+            }
+        } else {
+            recordHookMissing('BattleWorktable', 'enter');
+            ok = false;
+        }
+
+        // 2. CardProc.getCardPreview (gamecore/battle/card_proc.js:566)
+        if (CardProc && typeof CardProc.getCardPreview === 'function') {
+            if (!CardProc.getCardPreview.__smPreviewGuardHooked) {
+                var origGetCardPreview = CardProc.getCardPreview;
+                var wrappedGetCardPreview = async function (uctx, opts) {
+                    var waitDeadline = Date.now() + 1500;
+                    while (previewGuardState.inGetCardPreview > 0 && previewGuardState.activePromise && Date.now() < waitDeadline) {
+                        await waitActivePreviewSettled(Math.max(50, waitDeadline - Date.now()));
+                    }
+                    var wt = resolveWtFromUctx(uctx);
+                    if (previewGuardState.inGetCardPreview === 0) {
+                        healLeakedPreview(wt, 'CardProc.getCardPreview.entry');
+                    }
+                    var runResolve = null;
+                    var gatePromise = new Promise(function (r) { runResolve = r; });
+                    previewGuardState.inGetCardPreview++;
+                    previewGuardState.activePromise = gatePromise;
+                    try {
+                        return await origGetCardPreview.apply(this, arguments);
+                    } finally {
+                        previewGuardState.inGetCardPreview = Math.max(0, previewGuardState.inGetCardPreview - 1);
+                        if (previewGuardState.activePromise === gatePromise) {
+                            previewGuardState.activePromise = null;
+                        }
+                        if (previewGuardState.inGetCardPreview === 0) {
+                            healLeakedPreview(wt || resolveWtFromUctx(uctx), 'CardProc.getCardPreview.exit');
+                        }
+                        if (runResolve) runResolve();
+                    }
+                };
+                wrappedGetCardPreview.__smPreviewGuardHooked = true;
+                CardProc.getCardPreview = wrappedGetCardPreview;
+            }
+        } else {
+            recordHookMissing('CardProc', 'getCardPreview');
+            ok = false;
+        }
+
+        // 3. ExecutionExchange.prototype.execute (gamecore/foundation/execution_exchange.js:115)
+        if (ExecutionExchange && ExecutionExchange.prototype && typeof ExecutionExchange.prototype.execute === 'function') {
+            if (!ExecutionExchange.prototype.execute.__smPreviewGuardHooked) {
+                var origExecute = ExecutionExchange.prototype.execute;
+                var wrappedExecute = async function (ctxName, params) {
+                    var waitDeadline = Date.now() + 1500;
+                    while (previewGuardState.inGetCardPreview > 0 && previewGuardState.activePromise && Date.now() < waitDeadline) {
+                        if (DeferredCardPreview && typeof DeferredCardPreview.discard === 'function') {
+                            try { DeferredCardPreview.discard(this.uctx); } catch (_) {}
+                        }
+                        await waitActivePreviewSettled(Math.max(50, waitDeadline - Date.now()));
+                    }
+                    var dcpLocked = false;
+                    if (DeferredCardPreview && typeof DeferredCardPreview.beginCommand === 'function') {
+                        try {
+                            DeferredCardPreview.beginCommand(this.uctx);
+                            dcpLocked = true;
+                        } catch (_) {}
+                    }
+                    try {
+                        if (previewGuardState.inGetCardPreview === 0) {
+                            healLeakedPreview(
+                                resolveWtFromUctx(this.uctx),
+                                'ExecutionExchange.execute',
+                                { ctxName: ctxName, cmd: params && params.cmd }
+                            );
+                        }
+                        return await origExecute.apply(this, arguments);
+                    } finally {
+                        if (dcpLocked && DeferredCardPreview && typeof DeferredCardPreview.endCommand === 'function') {
+                            try { DeferredCardPreview.endCommand(this.uctx); } catch (_) {}
+                        }
+                    }
+                };
+                wrappedExecute.__smPreviewGuardHooked = true;
+                ExecutionExchange.prototype.execute = wrappedExecute;
+            }
+        } else {
+            recordHookMissing('ExecutionExchange', 'execute');
+            ok = false;
+        }
+
+        // 4. Optional DeferredCardPreview.beginCommand (1.0.885+, game/ingame/battle/deferred_card_preview.js:279)
+        if (DeferredCardPreview && typeof DeferredCardPreview.beginCommand === 'function') {
+            if (!DeferredCardPreview.beginCommand.__smPreviewGuardHooked) {
+                var origBeginCommand = DeferredCardPreview.beginCommand;
+                var wrappedBeginCommand = function (uctx) {
+                    var res = origBeginCommand.apply(this, arguments);
+                    if (previewGuardState.inGetCardPreview === 0) {
+                        healLeakedPreview(resolveWtFromUctx(uctx), 'DeferredCardPreview.beginCommand');
+                    }
+                    return res;
+                };
+                wrappedBeginCommand.__smPreviewGuardHooked = true;
+                DeferredCardPreview.beginCommand = wrappedBeginCommand;
+            }
+        }
+
+        if (ok) {
+            state.hooks.previewGuard = true;
+            if (G.__CZN_BATTLE_DIAG__) {
+                G.__CZN_BATTLE_DIAG__.previewGuard = previewGuardState;
+            }
+        }
+    }
+
+    async function installAllMainModuleHooks(ML) {
+        if (!ML || typeof ML.loadModule !== 'function') return;
+        installCocosSchedulerHook();
+        installCocosActionHooks();
+        installCocosLabelT2SHooks();
+
+        try {
+            var moduleSpecs = [
+                'framework/boost.ts',                       // 0
+                'framework/scheduler_manager.ts',           // 1 (split from framework/scheduler.ts)
+                'framework/framework.ts',                   // 2
+                'framework/action_manager.ts',              // 3
+                'framework/action_objects.ts',              // 4
+                'game/draw_fx.ts',                          // 5
+                'platform/uiloader.ts',                     // 6
+                'framework/effect.ts',                      // 7
+                'game/ingame/battle/battle_stage.ts',       // 8
+                'game_ui/battle_stage_ui.ts',               // 9
+                'game/ingame/battle/battle_unit_layout.ts', // 10
+                'game_ui/ingame/deck/battle_deck_ui.ts',    // 11
+                'game/ingame/entity/entity_enemy.ts',       // 12
+                'game/ingame/entity/entity_manager.ts',     // 13
+                'framework/animation_node.ts',              // 14
+                'framework/aninode_component_united.ts',    // 15
+                'framework/aninode_component_event.ts',     // 16
+                'framework/aninode_component_shader.ts',    // 17
+                'data/resdb.ts',                            // 18
+                'framework/textdict.ts',                    // 19
+                'game/mail_util.ts',                        // 20
+                'game_ui/toast/notice_rolling_toast.ts',    // 21
+                'game/tooltip.ts',                          // 22
+                'framework/auto_system.ts',                 // 23
+                'framework/netquery.ts',                    // 24
+                'framework/network.ts',                     // 25
+                'game/ingame/battle/battle_logic.ts',       // 26
+                'game_ui/common/confirm_popup.ts',          // 27
+                'game/event_manager/stage_event.ts',        // 28
+                'game/event_manager/battle_event.ts',       // 29
+                'gamecore/foundation/execution_exchange.ts',// 30
+                'gamecore/contents/battle_worktable.ts',    // 31
+                'gamecore/battle/card_proc.ts',             // 32
+                'game/ingame/battle/deferred_card_preview.ts', // 33
+            ];
+            var results = await Promise.all(moduleSpecs.map(function (p) {
+                return loadGameModule(ML, p);
+            }));
+            if (!results[1]) {
+                results[1] = await loadGameModule(ML, 'framework/scheduler.ts');
+            }
+            for (var mIdx = 0; mIdx < 18; mIdx++) {
+                if (!results[mIdx]) {
+                    recordHookMissing(moduleSpecs[mIdx], 'loadModule');
+                }
+            }
+
+            hookBoostModule(results[0]);
+            hookSchedulerModule(results[1]);
+            hookFrameworkModule(results[2]);
+            hookActionManagerModule(results[3]);
+            hookActionObjectsModule(results[4]);
+            hookDrawFxModule(results[5]);
+            hookUILoaderModule(results[6]);
+            hookEffectModule(results[7]);
+            hookBattleStageModule(results[8]);
+            hookBattleStageUIModule(results[9]);
+            hookBattleUnitLayoutModule(results[10]);
+            hookBattleDeckUIModule(results[11]);
+            hookEntityEnemyModule(results[12]);
+            hookEntityManagerModule(results[13]);
+            hookUnitedAndAnimationNode(results[14], results[15]);
+            hookEventComponentModule(results[16]);
+            hookShaderComponentModule(results[17]);
+            hookLocalizationExtraModules(results[18], results[19], results[20], results[21], results[22]);
+            if (results[23] && results[23].AutoSystem) {
+                state.refs.AutoSystem = results[23].AutoSystem;
+            }
+            hookBattleDiagModules(results[24], results[25], results[26], results[27], results[28], results[29], results[30]);
+            hookPreviewGuardModules(results[31], results[32], results[33], results[30]);
+
+            state.mainLoaded = true;
+            applyTimeScaleNow();
+            refreshUI();
+        } catch (err) {
+            try { console.error('[SpeedMod] Hook install error:', err); } catch (_) {}
+        }
+    }
+
+    // Intercept globalThis.ModuleLoader assignment from core/module_loader.js
+    function setupModuleLoaderTrap() {
+        var _internalML = G.ModuleLoader;
+
+        function patchML(ML) {
+            if (!ML || ML.__smPatched) return;
+            ML.__smPatched = true;
+            if (typeof ML.loadModules === 'function') {
+                var origLoadModules = ML.loadModules;
+                ML.loadModules = async function () {
+                    var res = await origLoadModules.apply(this, arguments);
+                    await installAllMainModuleHooks(ML);
+                    return res;
+                };
+            }
+        }
+
+        if (_internalML) {
+            patchML(_internalML);
+        } else {
+            try {
+                Object.defineProperty(G, 'ModuleLoader', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function () { return _internalML; },
+                    set: function (val) {
+                        _internalML = val;
+                        patchML(val);
+                    }
+                });
+            } catch (_) {}
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Floating Touch / Mouse Overlay UI + PC Hotkeys (F7..F12)
+    // -------------------------------------------------------------------------
+    var UI_AI_SHIFT = 0;
+
+    var uiNodes = {
+        root: null,
+        pillBg: null,
+        pillLabel: null,
+        panel: null,
+        sliderLabel: null,
+        sliderThumb: null,
+        presetBgs: [],
+        m1Bg: null,
+        m1Label: null,
+        m2Bg: null,
+        m2Label: null,
+        t2sBg: null,
+        t2sLabel: null,
+        kbListener: null,
+        afterUpdateListener: null,
+    };
+
+    var PILL_W = 186;
+    var PILL_H = 56;
+    var PANEL_W = 476;
+    var PANEL_H = 228 + UI_AI_SHIFT;
+    var SLIDER_X = 68;
+    var SLIDER_LEN = 296;
+
+    function makeColor(r, g, b, a) {
+        return new cc.Color(r, g, b, a === undefined ? 255 : a);
+    }
+
+    function createLabelNode(text, fontSize) {
+        var lbl = null;
+        try {
+            if (cc.Label && typeof cc.Label.createWithTTF === 'function') {
+                lbl = cc.Label.createWithTTF(text, 'font/font_main.ttf', fontSize);
+            }
+        } catch (_) {}
+        if (!lbl) {
+            try {
+                if (cc.Label && typeof cc.Label.createWithSystemFont === 'function') {
+                    lbl = cc.Label.createWithSystemFont(text, 'Arial', fontSize);
+                } else if (cc.Label && typeof cc.Label.create === 'function') {
+                    lbl = cc.Label.create(text, 'Arial', fontSize);
+                }
+            } catch (_) {}
+        }
+        if (lbl) lbl.__smIgnoreT2S = true;
+        return lbl;
+    }
+
+    function createTouchBox(w, h, color, onTap) {
+        var box;
+        if (typeof ccui !== 'undefined' && ccui.Widget && typeof ccui.Widget.create === 'function') {
+            box = ccui.Widget.create();
+            try { box.setAnchorPoint(0, 0); } catch (_) {}
+            box.setTouchEnabled(true);
+            var bg = cc.LayerColor.create(color);
+            setSize(bg, w, h);
+            box.addChild(bg, 0);
+            box._bgLayer = bg;
+            if (typeof onTap === 'function') {
+                box.addTouchEventListener(function (sender, evType) {
+                    // evType === 2 is TOUCH_EVENT_ENDED in Cocos UI Widget
+                    if (evType === 2) {
+                        onTap();
+                    }
+                });
+            }
+        } else {
+            box = cc.LayerColor.create(color);
+            box._bgLayer = box;
+        }
+        setSize(box, w, h);
+        return box;
+    }
+
+    function setBoxColor(box, r, g, b) {
+        var target = (box && box._bgLayer) ? box._bgLayer : box;
+        if (!target || !isValidObj(target)) return;
+        try { target.setColor(makeColor(r, g, b)); } catch (_) {}
+    }
+
+    function repositionPanel() {
+        if (!uiNodes.root || !uiNodes.panel || !isValidObj(uiNodes.panel)) return;
+        var ws = getWinSize();
+        var pos = getPos(uiNodes.root);
+        var px = 0;
+        if (pos.x + PANEL_W > ws.width - 12) {
+            px = (ws.width - 12) - pos.x - PANEL_W;
+        }
+        if (pos.x + px < 12) {
+            px = 12 - pos.x;
+        }
+        var py = (pos.y - PANEL_H - 10 >= 12) ? (-PANEL_H - 10) : (PILL_H + 10);
+        setPos(uiNodes.panel, px, py);
+    }
+
+    function refreshUI() {
+        if (!uiNodes.root || !isValidObj(uiNodes.root)) return;
+        try {
+            uiNodes.root.setVisible(!!state.uiVisible);
+            if (uiNodes.panel && isValidObj(uiNodes.panel)) {
+                uiNodes.panel.setVisible(!!(state.uiVisible && state.panelOpen));
+                if (state.panelOpen) repositionPanel();
+            }
+
+            if (uiNodes.pillLabel && isValidObj(uiNodes.pillLabel)) {
+                var spdTxt = (state.speed % 1 === 0) ? (state.speed + 'x') : (state.speed.toFixed(1) + 'x');
+                var tags = [];
+                if (state.mode1) tags.push('M1');
+                if (state.mode2) tags.push('M2');
+                if (state.t2s) tags.push('简');
+                if (state.guardActive) tags.push('1x保');
+                var fullTxt = tags.length > 0 ? (spdTxt + '·' + tags.join('+')) : spdTxt;
+                uiNodes.pillLabel.setString(fullTxt);
+
+                if (state.guardActive) {
+                    uiNodes.pillLabel.setColor(makeColor(255, 215, 70));
+                    setBoxColor(uiNodes.pillBg, 65, 52, 18);
+                } else if (state.mode1) {
+                    uiNodes.pillLabel.setColor(makeColor(255, 110, 110));
+                    setBoxColor(uiNodes.pillBg, 58, 22, 26);
+                } else if (state.mode2 || state.speed > 1.0) {
+                    uiNodes.pillLabel.setColor(makeColor(90, 255, 165));
+                    setBoxColor(uiNodes.pillBg, 20, 48, 38);
+                } else {
+                    uiNodes.pillLabel.setColor(makeColor(220, 225, 235));
+                    setBoxColor(uiNodes.pillBg, 24, 28, 38);
+                }
+            }
+
+            if (uiNodes.sliderLabel && isValidObj(uiNodes.sliderLabel)) {
+                uiNodes.sliderLabel.setString('全局倍速: ' + state.speed.toFixed(1) + 'x  (F9切换 / F10重置)');
+            }
+            if (uiNodes.sliderThumb && isValidObj(uiNodes.sliderThumb)) {
+                var pct = Math.max(0, Math.min(1, (state.speed - 1.0) / 9.0));
+                setPos(uiNodes.sliderThumb, SLIDER_X + pct * SLIDER_LEN - 12, 146 + UI_AI_SHIFT);
+            }
+
+            for (var i = 0; i < uiNodes.presetBgs.length; i++) {
+                var item = uiNodes.presetBgs[i];
+                if (item && isValidObj(item.box)) {
+                    var active = Math.abs(state.speed - item.val) < 0.05;
+                    setBoxColor(item.box, active ? 46 : 42, active ? 135 : 46, active ? 98 : 58);
+                }
+            }
+
+            if (uiNodes.m1Bg && isValidObj(uiNodes.m1Bg)) {
+                setBoxColor(uiNodes.m1Bg, state.mode1 ? 175 : 45, state.mode1 ? 52 : 48, state.mode1 ? 58 : 60);
+            }
+            if (uiNodes.m1Label && isValidObj(uiNodes.m1Label)) {
+                uiNodes.m1Label.setString('跳动画: ' + (state.mode1 ? 'ON' : 'OFF'));
+            }
+
+            if (uiNodes.m2Bg && isValidObj(uiNodes.m2Bg)) {
+                setBoxColor(uiNodes.m2Bg, state.mode2 ? 42 : 45, state.mode2 ? 132 : 48, state.mode2 ? 168 : 60);
+            }
+            if (uiNodes.m2Label && isValidObj(uiNodes.m2Label)) {
+                uiNodes.m2Label.setString('丝滑牌: ' + (state.mode2 ? 'ON' : 'OFF'));
+            }
+
+            if (uiNodes.t2sBg && isValidObj(uiNodes.t2sBg)) {
+                setBoxColor(uiNodes.t2sBg, state.t2s ? 46 : 45, state.t2s ? 142 : 48, state.t2s ? 96 : 60);
+            }
+            if (uiNodes.t2sLabel && isValidObj(uiNodes.t2sLabel)) {
+                uiNodes.t2sLabel.setString('繁转简: ' + (state.t2s ? 'ON' : 'OFF'));
+            }
+
+        } catch (_) {}
+    }
+
+    function buildFloatingUI() {
+        var ws = getWinSize();
+        if (state.posX < 0 || state.posY < 0) {
+            state.posX = 36;
+            state.posY = Math.max(120, ws.height - 96);
+        } else {
+            state.posX = Math.max(8, Math.min(ws.width - PILL_W - 8, state.posX));
+            state.posY = Math.max(8, Math.min(ws.height - PILL_H - 8, state.posY));
+        }
+
+        var root = cc.Node.create();
+        setPos(root, state.posX, state.posY);
+        uiNodes.root = root;
+
+        // 1. Draggable Pill Button
+        var pill = createTouchBox(PILL_W, PILL_H, makeColor(24, 28, 38, 220), null);
+        root.addChild(pill, 2);
+        uiNodes.pillBg = pill;
+
+        var pillBorderTop = cc.LayerColor.create(makeColor(90, 200, 255, 160));
+        setSize(pillBorderTop, PILL_W, 2);
+        setPos(pillBorderTop, 0, PILL_H - 2);
+        pill.addChild(pillBorderTop, 1);
+
+        var pillLbl = createLabelNode('1x·简', 22);
+        if (pillLbl) {
+            setPos(pillLbl, PILL_W / 2, PILL_H / 2);
+            pill.addChild(pillLbl, 2);
+            uiNodes.pillLabel = pillLbl;
+        }
+
+        // Drag + tap handler on pill widget
+        var dragStart = null;
+        var dragOrig = null;
+        var moved = false;
+
+        function extractTouchPos(sender, evType, x, y) {
+            if (typeof x === 'number' && typeof y === 'number') return { x: x, y: y };
+            var p = null;
+            try {
+                if (evType === 0 && sender.getTouchBeganPosition) p = sender.getTouchBeganPosition();
+                else if (evType === 1 && sender.getTouchMovePosition) p = sender.getTouchMovePosition();
+                else if (sender.getTouchEndPosition) p = sender.getTouchEndPosition();
+            } catch (_) {}
+            if (Array.isArray(p)) return { x: p[0] || 0, y: p[1] || 0 };
+            if (p && typeof p.x === 'number') return { x: p.x, y: p.y };
+            return { x: 0, y: 0 };
+        }
+
+        if (typeof pill.addTouchEventListener === 'function') {
+            pill.addTouchEventListener(function (sender, evType, x, y) {
+                var pt = extractTouchPos(sender, evType, x, y);
+                if (evType === 0) {
+                    dragStart = pt;
+                    dragOrig = getPos(root);
+                    moved = false;
+                } else if (evType === 1 && dragStart && dragOrig) {
+                    var dx = pt.x - dragStart.x;
+                    var dy = pt.y - dragStart.y;
+                    if (!moved && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) moved = true;
+                    if (moved) {
+                        var curWs = getWinSize();
+                        var nx = Math.max(4, Math.min(curWs.width - PILL_W - 4, dragOrig.x + dx));
+                        var ny = Math.max(4, Math.min(curWs.height - PILL_H - 4, dragOrig.y + dy));
+                        state.posX = nx;
+                        state.posY = ny;
+                        setPos(root, nx, ny);
+                        if (state.panelOpen) repositionPanel();
+                    }
+                } else if (evType === 2 || evType === 3) {
+                    if (moved) {
+                        saveConfig();
+                    } else if (evType === 2) {
+                        state.panelOpen = !state.panelOpen;
+                        refreshUI();
+                    }
+                    dragStart = null;
+                }
+            });
+        }
+
+        // 2. Expanded Touch Control Panel
+        var panel = createTouchBox(PANEL_W, PANEL_H, makeColor(18, 22, 30, 242), function () {});
+        panel.setVisible(false);
+        root.addChild(panel, 5);
+        uiNodes.panel = panel;
+
+        var panelHeaderLine = cc.LayerColor.create(makeColor(70, 160, 240, 180));
+        setSize(panelHeaderLine, PANEL_W, 2);
+        setPos(panelHeaderLine, 0, PANEL_H - 2);
+        panel.addChild(panelHeaderLine, 1);
+
+        // Slider Title
+        var sLbl = createLabelNode('全局倍速: 1.0x', 20);
+        if (sLbl) {
+            setPos(sLbl, PANEL_W / 2, 198 + UI_AI_SHIFT);
+            panel.addChild(sLbl, 2);
+            uiNodes.sliderLabel = sLbl;
+        }
+
+        // [-] button, Slider Track + Thumb, [+] button
+        var minusBtn = createTouchBox(44, 38, makeColor(44, 50, 64, 255), function () {
+            setUserSpeed(state.speed - 0.5);
+        });
+        setPos(minusBtn, 14, 140 + UI_AI_SHIFT);
+        var minusTxt = createLabelNode('-', 28);
+        if (minusTxt) { setPos(minusTxt, 22, 19); minusBtn.addChild(minusTxt, 2); }
+        panel.addChild(minusBtn, 2);
+
+        var plusBtn = createTouchBox(44, 38, makeColor(44, 50, 64, 255), function () {
+            setUserSpeed(state.speed + 0.5);
+        });
+        setPos(plusBtn, PANEL_W - 58, 140 + UI_AI_SHIFT);
+        var plusTxt = createLabelNode('+', 26);
+        if (plusTxt) { setPos(plusTxt, 22, 19); plusBtn.addChild(plusTxt, 2); }
+        panel.addChild(plusBtn, 2);
+
+        var sliderHit = createTouchBox(SLIDER_LEN + 24, 42, makeColor(28, 34, 46, 255), null);
+        setPos(sliderHit, SLIDER_X - 12, 138 + UI_AI_SHIFT);
+        panel.addChild(sliderHit, 2);
+
+        var track = cc.LayerColor.create(makeColor(95, 110, 135, 255));
+        setSize(track, SLIDER_LEN, 8);
+        setPos(track, SLIDER_X, 155 + UI_AI_SHIFT);
+        panel.addChild(track, 3);
+
+        var thumb = cc.LayerColor.create(makeColor(110, 235, 180, 255));
+        setSize(thumb, 24, 28);
+        setPos(thumb, SLIDER_X - 12, 146 + UI_AI_SHIFT);
+        panel.addChild(thumb, 4);
+        uiNodes.sliderThumb = thumb;
+
+        if (typeof sliderHit.addTouchEventListener === 'function') {
+            var updateFromSliderTouch = function (sender, evType, x, y) {
+                var pt = extractTouchPos(sender, evType, x, y);
+                var rPos = getPos(root);
+                var pPos = getPos(panel);
+                var localX = pt.x - (rPos.x + pPos.x);
+                var pct = Math.max(0, Math.min(1, (localX - SLIDER_X) / SLIDER_LEN));
+                var spd = 1.0 + pct * 9.0;
+                setUserSpeed(spd);
+            };
+            sliderHit.addTouchEventListener(function (sender, evType, x, y) {
+                if (evType === 0 || evType === 1 || evType === 2) {
+                    updateFromSliderTouch(sender, evType, x, y);
+                }
+            });
+        }
+
+        // Preset Row: [1x] [2x] [3x] [5x] [8x]
+        uiNodes.presetBgs = [];
+        var pw = 80;
+        var gap = 11;
+        var startX = 16;
+        for (var i = 0; i < PANEL_PRESETS.length; i++) {
+            (function (val, idx) {
+                var pBox = createTouchBox(pw, 40, makeColor(42, 46, 58, 255), function () {
+                    setUserSpeed(val);
+                });
+                setPos(pBox, startX + idx * (pw + gap), 84 + UI_AI_SHIFT);
+                var pTxt = createLabelNode(val + 'x', 21);
+                if (pTxt) {
+                    setPos(pTxt, pw / 2, 20);
+                    pBox.addChild(pTxt, 2);
+                }
+                panel.addChild(pBox, 2);
+                uiNodes.presetBgs.push({ val: val, box: pBox });
+            })(PANEL_PRESETS[i], i);
+        }
+
+        // Mode Row: [跳动画(F11)] [丝滑牌(F8)] [繁转简(F7)]
+        var m1Box = createTouchBox(140, 48, makeColor(45, 48, 60, 255), function () {
+            toggleMode1();
+        });
+        setPos(m1Box, 16, 18 + UI_AI_SHIFT);
+        var m1Txt = createLabelNode('跳动画: OFF', 19);
+        if (m1Txt) {
+            setPos(m1Txt, 70, 24);
+            m1Box.addChild(m1Txt, 2);
+            uiNodes.m1Label = m1Txt;
+        }
+        panel.addChild(m1Box, 2);
+        uiNodes.m1Bg = m1Box;
+
+        var m2Box = createTouchBox(140, 48, makeColor(45, 48, 60, 255), function () {
+            toggleMode2();
+        });
+        setPos(m2Box, 168, 18 + UI_AI_SHIFT);
+        var m2Txt = createLabelNode('丝滑牌: OFF', 19);
+        if (m2Txt) {
+            setPos(m2Txt, 70, 24);
+            m2Box.addChild(m2Txt, 2);
+            uiNodes.m2Label = m2Txt;
+        }
+        panel.addChild(m2Box, 2);
+        uiNodes.m2Bg = m2Box;
+
+        var t2sBox = createTouchBox(140, 48, makeColor(46, 142, 96, 255), function () {
+            toggleT2S();
+        });
+        setPos(t2sBox, 320, 18 + UI_AI_SHIFT);
+        var t2sTxt = createLabelNode('繁转简: ON', 19);
+        if (t2sTxt) {
+            setPos(t2sTxt, 70, 24);
+            t2sBox.addChild(t2sTxt, 2);
+            uiNodes.t2sLabel = t2sTxt;
+        }
+        panel.addChild(t2sBox, 2);
+        uiNodes.t2sBg = t2sBox;
+
+
+        repositionPanel();
+        refreshUI();
+        return root;
+    }
+
+    function ensureOverlayAttached() {
+        if (!cc || !cc.Director) return;
+        try {
+            var scene = cc.Director.getInstance().getRunningScene();
+            if (!scene || !isValidObj(scene)) return;
+
+            if (uiNodes.root && isValidObj(uiNodes.root)) {
+                var parent = uiNodes.root.getParent();
+                if (parent && isValidObj(parent)) {
+                    if (typeof G._get_cocos_refid === 'function') {
+                        if (G._get_cocos_refid(parent) === G._get_cocos_refid(scene)) return;
+                    } else if (parent === scene) {
+                        return;
+                    }
+                }
+                try { uiNodes.root.ejectFromParent(); } catch (_) {
+                    try { uiNodes.root.removeFromParent(true); } catch (__e) {}
+                }
+            }
+
+            uiNodes.root = null;
+            var created = buildFloatingUI();
+            if (created) {
+                scene.addChild(created, 999999);
+                refreshUI();
+            }
+        } catch (_) {}
+    }
+
+    function installInputAndTickListeners() {
+        if (!cc || !cc.Director) return;
+        try {
+            var disp = cc.Director.getInstance().getEventDispatcher();
+            if (!disp) return;
+
+            // 1) Per-frame scene keep-alive + timescale & Spark guard enforcement
+            if (!uiNodes.afterUpdateListener && cc.EventListenerCustom) {
+                var customListener = cc.EventListenerCustom.create('director_after_update', function () {
+                    ensureOverlayAttached();
+                    applyTimeScaleNow();
+                });
+                disp.addEventListenerWithFixedPriority(customListener, 1);
+                uiNodes.afterUpdateListener = customListener;
+            }
+
+            // 2) PC Keyboard Hotkeys (F7=T2S, F8=Mode2, F9=Cycle Speed, F10=Reset 1x, F11=Mode1, F12=Show/Hide UI)
+            if (!uiNodes.kbListener && cc.EventListenerKeyboard) {
+                var kb = cc.EventListenerKeyboard.create();
+                var KC = (typeof cce !== 'undefined' && cce.KeyCode) ? cce.KeyCode : {};
+                var KEY_F7 = KC.KEY_F7 !== undefined ? KC.KEY_F7 : 53;
+                var KEY_F8 = KC.KEY_F8 !== undefined ? KC.KEY_F8 : 54;
+                var KEY_F9 = KC.KEY_F9 !== undefined ? KC.KEY_F9 : 55;
+                var KEY_F10 = KC.KEY_F10 !== undefined ? KC.KEY_F10 : 56;
+                var KEY_F11 = KC.KEY_F11 !== undefined ? KC.KEY_F11 : 57;
+                var KEY_F12 = KC.KEY_F12 !== undefined ? KC.KEY_F12 : 58;
+
+                var onKeyDown = function (keyCode) {
+                    if (keyCode === KEY_F9 || keyCode === 120) {
+                        cyclePresetSpeed();
+                    } else if (keyCode === KEY_F10 || keyCode === 121) {
+                        setUserSpeed(1.0);
+                    } else if (keyCode === KEY_F11 || keyCode === 122) {
+                        toggleMode1();
+                    } else if (keyCode === KEY_F8 || keyCode === 119) {
+                        toggleMode2();
+                    } else if (keyCode === KEY_F7 || keyCode === 118) {
+                        toggleT2S();
+                    } else if (keyCode === KEY_F12 || keyCode === 123) {
+                        toggleUIVisible();
+                    }
+                };
+
+                if (typeof kb.registerScriptHandler === 'function' && typeof cce !== 'undefined' && cce.Handler) {
+                    kb.registerScriptHandler(onKeyDown, cce.Handler.EVENT_KEYBOARD_PRESSED);
+                } else {
+                    kb.onKeyPressed = onKeyDown;
+                }
+                disp.addEventListenerWithFixedPriority(kb, 1);
+                uiNodes.kbListener = kb;
+            }
+        } catch (_) {}
+    }
+
+    // -------------------------------------------------------------------------
+    // Bootstrap Entry
+    // -------------------------------------------------------------------------
+    loadConfig();
+    installConsoleDiagHook();
+    setupLocalizationTraps();
+    setupModuleLoaderTrap();
+    installCocosSchedulerHook();
+    installCocosLabelT2SHooks();
+    installCocosActionHooks();
+    installInputAndTickListeners();
+})();
