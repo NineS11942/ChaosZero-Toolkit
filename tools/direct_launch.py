@@ -54,7 +54,10 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # Constants
-STOVE_CLIENT_ID = "ade4eef6ece95851357ac0b0276361d3d65078938cd33ad4718365b05119f24f"
+# PC Launcher client_id (PINE_LAUNCHER_APP_KEY in STOVE.exe / IdentityLib.dll), paired with PINE_ENCRYPT_KEY_STRING
+STOVE_CLIENT_ID = "5faa0926311687ccc34a598d9640a48909a86a0e93afdf586ab088a3d01a93d3"
+# Legacy Portal_Web client_id kept only so older stove_session.json files can still refresh silently
+LEGACY_WEB_CLIENT_ID = "ade4eef6ece95851357ac0b0276361d3d65078938cd33ad4718365b05119f24f"
 GAME_ID = "STOVE_CHAOSZERO"
 PIPE_NAME = rf"\\.\pipe\15BADE76-0E87-422B-A75B-B2049FE5F5F5\{GAME_ID}"
 DEFAULT_GAME_ROOT = r"C:\Games\ChaosZeroNightmare"
@@ -409,7 +412,12 @@ def _format_stove_signin_error(code: Any, msg: str) -> str:
     low = str(msg or "").lower()
     if code in (49700, 49701, 49702) or "captcha" in low:
         return "需要完成 STOVE 安全验证。"
-    if "password" in low or "invalid" in low or "not match" in low or code in (49001, 49002, 49101, 49102, 49104):
+    if (
+        code in (43000, 49001, 49002, 49101, 49102, 49104)
+        or "id or pw" in low
+        or "password" in low
+        or "not match" in low
+    ):
         return f"STOVE 账号或密码错误 (code={code}: {msg})"
     if "block" in low or "lock" in low or "suspend" in low:
         return f"该账号当前受限或已锁定，请先在 STOVE 网页端确认状态 (code={code}: {msg})"
@@ -437,8 +445,6 @@ def stove_password_signin(
             "user_id": uid,
             "password": encrypt_stove_password(pwd),
         },
-        "inflow_path": "LAUNCHER",
-        "game_no": 0,
         "gds_info": gds,
     }
     s_headers = stove_api_headers(caller_detail, "STOVE_LAUNCHER", gds)
@@ -457,7 +463,7 @@ def stove_password_signin(
             flush=True,
         )
         session, gds = _persist_launcher_session(
-            session_path, session, caller_detail, lang, s_val, provider_cd="SO"
+            session_path, session, caller_detail, lang, s_val, provider_cd="SO", client_id=STOVE_CLIENT_ID
         )
         _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
         if game_val is None:
@@ -480,7 +486,7 @@ def stove_password_signin(
         }
 
     # 3. Secondary OTP / Authenticator challenge
-    auth_code = str(s_val.get("authorization_code") or "").strip()
+    auth_code = str(s_val.get("authorization_code") or (s_val.get("code") if s_val.get("is_otp") else "") or "").strip()
     if auth_code:
         verify_type = str(s_val.get("verify_type") or "OTP").strip()
         otp_session = str(s_val.get("session") or "").strip()
@@ -566,7 +572,7 @@ def stove_otp_verify_and_finish(
         }
 
     session, gds = _persist_launcher_session(
-        session_path, session, caller_detail, lang, t_val, provider_cd="SO"
+        session_path, session, caller_detail, lang, t_val, provider_cd="SO", client_id=STOVE_CLIENT_ID
     )
     _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
     if game_val is None:
@@ -580,9 +586,14 @@ def stove_otp_verify_and_finish(
     }
 
 
-def refresh_launcher_session(caller_detail: str, refresh_token: str, gds: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+def refresh_launcher_session(
+    caller_detail: str,
+    refresh_token: str,
+    gds: dict[str, Any],
+    client_id: str = "",
+) -> tuple[bool, dict[str, Any]]:
     payload = {
-        "client_id": STOVE_CLIENT_ID,
+        "client_id": client_id or STOVE_CLIENT_ID,
         "service_id": "Launcher",
         "refresh_token": refresh_token,
         "gds_info": gds,
@@ -640,6 +651,7 @@ def _persist_launcher_session(
     lang: str,
     launcher_val: dict[str, Any],
     provider_cd: str = "",
+    client_id: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cached_member = session.get("member") if isinstance(session.get("member"), dict) else {}
     member = dict(cached_member)
@@ -657,6 +669,7 @@ def _persist_launcher_session(
     session.update(
         {
             "caller_detail": caller_detail,
+            "client_id": str(client_id or session.get("client_id") or STOVE_CLIENT_ID),
             "lang": lang,
             "provider_cd": str(provider_cd or member.get("provider_cd") or member.get("login_provider_cd") or session.get("provider_cd") or "GP"),
             "access_token": new_at,
@@ -710,10 +723,13 @@ def ensure_auth_session(
     # Refresh path: use persisted refresh_token if fast path didn't yield a game token
     if game_val is None and not force_login and session.get("refresh_token"):
         print("[AUTH] 尝试通过 refresh_token 静默刷新 STOVE 会话...", flush=True)
-        ok, res = refresh_launcher_session(caller_detail, str(session["refresh_token"]), gds)
+        refresh_cid = str(session.get("client_id") or LEGACY_WEB_CLIENT_ID)
+        ok, res = refresh_launcher_session(caller_detail, str(session["refresh_token"]), gds, client_id=refresh_cid)
         if ok:
             print(f"[AUTH] 静默刷新成功! access_token={mask_token(str(res.get('access_token', '')))}", flush=True)
-            session, gds = _persist_launcher_session(session_path, session, caller_detail, lang, res)
+            session, gds = _persist_launcher_session(
+                session_path, session, caller_detail, lang, res, client_id=refresh_cid
+            )
             _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
 
     # Interactive Google OAuth path (first login, --login, or refresh_token expired)
@@ -723,7 +739,9 @@ def ensure_auth_session(
             f"[AUTH] Google 登录成功! access_token={mask_token(str(launcher_val.get('access_token', '')))}",
             flush=True,
         )
-        session, gds = _persist_launcher_session(session_path, session, caller_detail, lang, launcher_val, provider_cd="GP")
+        session, gds = _persist_launcher_session(
+            session_path, session, caller_detail, lang, launcher_val, provider_cd="GP", client_id=STOVE_CLIENT_ID
+        )
         _, game_val = fetch_game_session(caller_detail, str(session["access_token"]), gds)
 
     if game_val is None:
