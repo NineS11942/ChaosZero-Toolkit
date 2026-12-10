@@ -37,12 +37,14 @@
     var SETTING_TYPE_HUD = 2;             // ANINODE_SETTING_TYPE.HUD                  (animation_node_structs.js:16)
     var HUD_REASON_ANIM = 'ANIM_EVENT';
     var HUD_REASON_CUTIN = 'CUTIN';
-    var SCTAG_TOUCH_EFFECT = 100;         // scTAG.TOUCH_EFFECT_SCHEDULER_TAG          (scheduler.js:19)
-    var SCTAG_POPUP_OVERLAY = 101;        // scTAG.POPUP_OVERLAY_SCHEDULER_TAG         (scheduler.js:17)
-    var SCTAG_LIVEEVENT_BG_FROZEN = 106;  // scTAG.LIVEEVENT_BG_FROZEN_SCHEDULER_TAG   (scheduler.js:31)
-    var SCALED_SC_TAGS = [102, 103, 104, 105]; // STORY, PIECE, TUTORIAL, LIVEEVENT_BG
     var CARD_UI_STATE_USE = 2;            // CardUIState.USE                           (card_ui_layout.js:23)
+    var CARD_SELECT_UI_R_SPARK = 0;       // GameCardSelectUIType.R_SPARK              (ui_defines.js:42)
     var CARD_SELECT_UI_R_SPARK_AGAIN = 2; // GameCardSelectUIType.R_SPARK_AGAIN        (ui_defines.js:46)
+    var GAME_CMD_TRY_USE_CARD = 5;        // GAME_COMMAND.TRY_USE_CARD                 (game_broadcaster.js:53)
+    var INGAME_CUTIN_MODE_CURTAIN = 0;    // INGAME_CUTIN_MODE.CURTAIN                 (battle_defines.js:14)
+    var LOGIC_STATE_MAIN_PHASE_AUTO_AVAILABLE = 26; // LogicState.MainPhaseAutoAvailable (battle_state_enums.js:57)
+    var COMBAT_STYLE_CLOSE_COMBAT = 1;    // CombatStyle.CLOSE_COMBAT                  (game_define.js:861)
+    var COMBAT_STYLE_AREA_ATTACK = 3;     // CombatStyle.AREA_ATTACK                   (game_define.js:865)
     // Verified PRESET_COMMAND_TYPE strings for the 10 async ShaderComponent post-process tokens
     // whose playTokenDuringState branch is a no-op `break;` (aninode_component_united.js:652-731, 955-965)
     var MODE1_FAST_END_SHADER_CMDS = {
@@ -85,18 +87,17 @@
         guardActive: false,
         cdnBypassActive: false,
         cdnBypassReason: '',
-        sparkSelectDepth: 0,
-        multiplayLobbyDepth: 0,
         cardWaitSkipDepth: 0,
         mode1SkillSkipDepth: 0,
         enemyEnterSkipDepth: 0,
-        enemyEnterSuppressSchedIds: {},
-        curtainCutinScaleDepth: 0,
+        wallClockWatchdogDepth: 0,
+        mainPhaseAutoWatchdogDepth: 0,
+        _preBootMainScaled: false,
         _wasMultiplayForced: false,
+        _wasCustomScaled: false,
         mainLoaded: false,
         hooks: {
             cocosActions: false,
-            cocosScheduler: false,
             cocosLabels: false,
             t2s: false,
             boost: false,
@@ -111,6 +112,7 @@
             battleStageUI: false,
             battleUnitLayout: false,
             battleDeckUI: false,
+            battleLogic: false,
             entityEnemy: false,
             entityManager: false,
             animationNode: false,
@@ -119,9 +121,9 @@
             shaderComponent: false,
             battleDiag: false,
             previewGuard: false,
+            popupGuard: false,
             gameCardSelectUI: false,
             gameCardSelectUIRSpark: false,
-            rSparkManager: false,
             multiplayLobby: false,
             cdnPatch: false,
         },
@@ -136,6 +138,11 @@
             GameResDB: null,
             TextDict: null,
             ToolTip: null,
+            PopupStore: null,
+            GameCardSelectUIBase: null,
+            MovieTransition: null,
+            IngameNoticeEventMod: null,
+            EventManagerMod: null,
         }
     };
 
@@ -342,8 +349,7 @@
         prefetchStarted: false,
     };
 
-    var PATCH_DOWNLOAD_COMMITTED_STATUS_RE = /^(?:ask_download|downloading|migrating|verifying_files)/i;
-    var PATCH_DOWNLOAD_ACTIVE_STATUS_RE = /^(?:ask_download|downloading|migrating)/i;
+    var PATCH_ARCHIVE_MUTATING_STATUS_RE = /^(?:downloading|migrating|verifying_files)/i;
 
     function installGlobalWrapper(name, wrappedFn) {
         try {
@@ -363,6 +369,10 @@
         }
     }
 
+    function isPreBootResourcesLoaded() {
+        return !!(G.pre && G.pre.is_load_application_resources);
+    }
+
     function isSsraVerifyRequested() {
         try {
             var fn = cdnPatchCtx.origGetenv || G._getenv;
@@ -380,7 +390,20 @@
         return false;
     }
 
-    function isPatchDownloadCommitted() {
+    function isPatchAwaitingDownloadApproval() {
+        try {
+            var fn = cdnPatchCtx.origGetenv || G._getenv;
+            if (typeof fn === 'function') {
+                return String(fn.call(G, 'patch.status', '') || '') === 'ask_download';
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    // Only latch downloadCommitted once local archive mutation/verification has actually started
+    // (approved === 'true', download_complete > 0 bytes written, or downloading/migrating/verifying_files).
+    // Never latch permanently on patch.download_total > 0 (populated prior to approval and stale across retries).
+    function isLocalArchiveMutating() {
         if (cdnPatchCtx.downloadCommitted) return true;
         try {
             var fn = cdnPatchCtx.origGetenv || G._getenv;
@@ -389,7 +412,7 @@
                     cdnPatchCtx.downloadCommitted = true;
                     return true;
                 }
-                if (Number(fn.call(G, 'patch.download_total', '0')) > 0) {
+                if (Number(fn.call(G, 'patch.download_complete', '0')) > 0) {
                     cdnPatchCtx.downloadCommitted = true;
                     return true;
                 }
@@ -399,7 +422,7 @@
                     cdnPatchCtx.downloadCommitted = true;
                     return true;
                 }
-                if (PATCH_DOWNLOAD_COMMITTED_STATUS_RE.test(rawStatus)) {
+                if (PATCH_ARCHIVE_MUTATING_STATUS_RE.test(rawStatus)) {
                     cdnPatchCtx.downloadCommitted = true;
                     return true;
                 }
@@ -408,13 +431,13 @@
         return false;
     }
 
-    function hasLocalSsraManifest() {
+    function findLocalSsraManifestPath() {
         try {
             if (typeof cc === 'undefined' || !cc || !cc.FileUtils || typeof cc.FileUtils.getInstance !== 'function') {
-                return false;
+                return '';
             }
             var fu = cc.FileUtils.getInstance();
-            if (!fu || typeof fu.isFileExist !== 'function') return false;
+            if (!fu || typeof fu.isFileExist !== 'function') return '';
 
             var envManifest = '';
             try {
@@ -446,11 +469,15 @@
             for (var i = 0; i < candidates.length; i++) {
                 var p = candidates[i];
                 if (p && fu.isFileExist(p)) {
-                    return true;
+                    return p;
                 }
             }
         } catch (_) {}
-        return false;
+        return '';
+    }
+
+    function hasLocalSsraManifest() {
+        return !!findLocalSsraManifestPath();
     }
 
     function isRecoverableCdnPatchError(errVal) {
@@ -464,12 +491,14 @@
         return /E224\d\d|HTTP\s*(?:403|404|408|429|5\d\d)|remote access denied|remote file not found|remote server error|unexpected HTTP response|download timed out|timed?\s*out|connection failed|TLS connection failed|name resolution failed|download transport failed|can'?t get data file|cannot get data file/i.test(s);
     }
 
-    function canTriggerCdnBypassNow() {
+    function canTriggerCdnBypassNow(allowPausedOnRecoverable) {
         if (!state.cdnBypass && !state.skipCdnCheck) return false;
+        if (isPreBootResourcesLoaded()) return false;
         if (!cdnPatchCtx.normalPatchStarted) return false;
-        if (G.pre && G.pre.pause_director_after_draw) return false;
+        if (!allowPausedOnRecoverable && G.pre && G.pre.pause_director_after_draw) return false;
         if (isPrePatchBlockedByMaintenanceOrVerify()) return false;
-        if (isPatchDownloadCommitted()) return false;
+        if (isLocalArchiveMutating()) return false;
+        if (isPatchAwaitingDownloadApproval()) return false;
         return hasLocalSsraManifest();
     }
 
@@ -487,11 +516,30 @@
             if (typeof cdnPatchCtx.origGetenv === 'function' && typeof cdnPatchCtx.origSetenv === 'function') {
                 var curManifest = String(cdnPatchCtx.origGetenv.call(G, 'archive.ssra.manifest', '') || '').trim();
                 if (!curManifest) {
-                    // Mobile/pre-init fallback if native engine hasn't populated archive.ssra.manifest yet
-                    cdnPatchCtx.origSetenv.call(G, 'archive.ssra.manifest', 'gameres/manifest.ssra');
+                    var matchedPath = findLocalSsraManifestPath() || 'gameres/manifest.ssra';
+                    cdnPatchCtx.origSetenv.call(G, 'archive.ssra.manifest', matchedPath);
                 }
+                // Clear patch.download.completed so init.js:452-456 does not flash showDownloadCompleteProgress()
+                cdnPatchCtx.origSetenv.call(G, 'patch.download.completed', 'false');
                 cdnPatchCtx.origSetenv.call(G, 'patch.error', '');
                 cdnPatchCtx.origSetenv.call(G, 'patch.status', 'complete');
+            }
+        } catch (_) {}
+        // Close any visible pre-boot collecting / recoverable error dialog and resume pre-boot loop
+        try {
+            if (G.TitleScenePre) {
+                if (typeof G.TitleScenePre.hideCollectingPopup === 'function') {
+                    G.TitleScenePre.hideCollectingPopup();
+                }
+                if (typeof G.TitleScenePre.hideNoticePopup === 'function') {
+                    G.TitleScenePre.hideNoticePopup();
+                }
+            }
+        } catch (_) {}
+        try {
+            if (G.pre && G.pre.pause_director_after_draw && !G.pre.is_maintenance &&
+                !isPrePatchBlockedByMaintenanceOrVerify() && !isPreBootResourcesLoaded()) {
+                G.pre.pause_director_after_draw = false;
             }
         } catch (_) {}
         try {
@@ -516,12 +564,12 @@
         saveConfig();
         if (state.cdnBypass &&
             cdnPatchCtx.installed &&
-            !cdnPatchCtx.bypassTriggered &&
-            canTriggerCdnBypassNow()) {
+            !cdnPatchCtx.bypassTriggered) {
             try {
                 var fn = cdnPatchCtx.origGetenv || G._getenv;
                 var curErr = (typeof fn === 'function') ? String(fn.call(G, 'patch.error', '') || '') : '';
-                if (curErr && isRecoverableCdnPatchError(curErr)) {
+                // Allow manual recovery even after init.js:445 set pause_director_after_draw = true on a 403 dialog
+                if (curErr && isRecoverableCdnPatchError(curErr) && canTriggerCdnBypassNow(true)) {
                     activateCdnBypass('cdnBypass_manual:' + curErr);
                     return;
                 }
@@ -535,14 +583,16 @@
         saveConfig();
         if (state.skipCdnCheck &&
             cdnPatchCtx.installed &&
-            cdnPatchCtx.normalPatchStarted &&
-            !cdnPatchCtx.bypassTriggered &&
-            (!G.pre || (!G.pre.pause_director_after_draw && !G.pre.is_load_application_resources && !G.pre.is_maintenance)) &&
-            !isPrePatchBlockedByMaintenanceOrVerify() &&
-            !isPatchDownloadCommitted() &&
-            hasLocalSsraManifest()) {
-            activateCdnBypass('skipCdnCheck_manual');
-            return;
+            !cdnPatchCtx.bypassTriggered) {
+            try {
+                var fn = cdnPatchCtx.origGetenv || G._getenv;
+                var curErr = (typeof fn === 'function') ? String(fn.call(G, 'patch.error', '') || '') : '';
+                var canRecoverPaused = !curErr || isRecoverableCdnPatchError(curErr);
+                if (canRecoverPaused && canTriggerCdnBypassNow(true)) {
+                    activateCdnBypass('skipCdnCheck_manual');
+                    return;
+                }
+            } catch (_) {}
         }
         refreshUI();
     }
@@ -627,13 +677,17 @@
         var wrappedStartPatch = makeStartPatchWrapper(cdnPatchCtx.origStartPatch);
 
         var wrappedGetenv = function (key) {
+            // Scope _getenv interception strictly to pre-boot before main application resources load
+            if (isPreBootResourcesLoaded()) {
+                return cdnPatchCtx.origGetenv.apply(this, arguments);
+            }
             if (key === 'patch.error') {
                 var errVal = cdnPatchCtx.origGetenv.apply(this, arguments);
                 if (cdnPatchCtx.bypassTriggered) {
                     return '';
                 }
                 if (errVal && isRecoverableCdnPatchError(errVal)) {
-                    if (canTriggerCdnBypassNow()) {
+                    if (canTriggerCdnBypassNow(false)) {
                         activateCdnBypass(errVal);
                         return '';
                     }
@@ -649,7 +703,7 @@
                         verinfoErr === '' &&
                         (state.cdnBypass || state.skipCdnCheck) &&
                         !isPrePatchBlockedByMaintenanceOrVerify() &&
-                        !isPatchDownloadCommitted() &&
+                        !isLocalArchiveMutating() &&
                         hasLocalSsraManifest()) {
                         return '';
                     }
@@ -669,7 +723,7 @@
                     if (statusStr === 'verifying_files') {
                         cdnPatchCtx.verifySessionActive = true;
                         cdnPatchCtx.downloadCommitted = true;
-                    } else if (PATCH_DOWNLOAD_ACTIVE_STATUS_RE.test(statusStr)) {
+                    } else if (PATCH_ARCHIVE_MUTATING_STATUS_RE.test(statusStr)) {
                         cdnPatchCtx.downloadCommitted = true;
                     }
                 }
@@ -706,47 +760,8 @@
     }
 
     // -------------------------------------------------------------------------
-    // Protection Guard, Scheduler Exemption & Effective TimeScale Calculation
+    // Pull-Based Protection Guard & Single-Authority BoostSchedulerState Control
     // -------------------------------------------------------------------------
-    var exemptSchedRefIds = new Set();
-    var _rawSetTimeScale = null;
-    var _internalScaleBypass = false;
-    var _nextFallbackSchedId = 1;
-
-    function getSchedRefId(sched) {
-        if (!sched) return null;
-        var rid = getRefId(sched);
-        if (rid != null) return String(rid);
-        try {
-            if (!sched.__smSchedFallbackId) {
-                sched.__smSchedFallbackId = 'sm_sched_' + (_nextFallbackSchedId++);
-            }
-            return sched.__smSchedFallbackId;
-        } catch (_) {}
-        return null;
-    }
-
-    function markExemptScheduler(sched) {
-        if (!sched) return;
-        try { sched.__smExempt = true; } catch (_) {}
-        var rid = getRefId(sched);
-        if (rid != null) exemptSchedRefIds.add(rid);
-    }
-
-    function isExemptScheduler(sched) {
-        if (!sched) return false;
-        try {
-            if (sched.__smExempt) return true;
-            var rid = getRefId(sched);
-            if (rid != null && exemptSchedRefIds.has(rid)) return true;
-            if (typeof sched.getTag === 'function') {
-                var tag = sched.getTag();
-                if (tag === SCTAG_TOUCH_EFFECT || tag === SCTAG_POPUP_OVERLAY || tag === SCTAG_LIVEEVENT_BG_FROZEN) return true;
-            }
-        } catch (_) {}
-        return false;
-    }
-
     function isMultiplayForced() {
         try {
             var b = state.refs.Boost || G.Boost;
@@ -757,74 +772,24 @@
         return false;
     }
 
-    function setSchedulerScaleRaw(sched, val) {
-        if (!sched || !isValidObj(sched)) return;
-        _internalScaleBypass = true;
+    function isMiniGameScene() {
         try {
-            if (_rawSetTimeScale) {
-                _rawSetTimeScale.call(sched, val);
-            } else if (typeof sched.setTimeScale === 'function') {
-                sched.setTimeScale(val);
+            var sm = G.SceneManager;
+            if (!sm) return false;
+            if (sm.isMiniGameNow) return true;
+            if (typeof sm.getCurrentSceneName === 'function') {
+                var sname = sm.getCurrentSceneName();
+                if (sname === 'rhythm_game' || sname === 'tycoon_rooty') return true;
             }
-        } catch (_) {
-        } finally {
-            _internalScaleBypass = false;
-        }
+        } catch (_) {}
+        return false;
     }
 
-    function installCocosSchedulerHook() {
-        if (state.hooks.cocosScheduler || !G.cc || !cc.Scheduler || !cc.Scheduler.prototype) return;
-        var proto = cc.Scheduler.prototype;
-        if (typeof proto.setTimeScale !== 'function') {
-            recordHookMissing('cc.Scheduler', 'setTimeScale');
-            return;
-        }
-        if (proto.setTimeScale.__smHooked) {
-            state.hooks.cocosScheduler = true;
-            return;
-        }
-        var origSet = proto.setTimeScale;
-        _rawSetTimeScale = origSet;
-
-        var wrappedSet = function (val) {
-            if (_internalScaleBypass || typeof val !== 'number') {
-                return origSet.apply(this, arguments);
-            }
-            if (state.autoGuard && isMultiplayForced()) {
-                return origSet.apply(this, arguments);
-            }
-            if (val === 0) {
-                // Synchronously suppress only EntityEnemy.enterWithAnimation's pre-await setTimeScale(0)
-                // on that enemy's own scheduler (entity_enemy.js:373) so modal popups are never blocked.
-                var rid = getSchedRefId(this);
-                if (rid != null && state.enemyEnterSuppressSchedIds[rid] > 0) {
-                    return;
-                }
-                return origSet.call(this, 0);
-            }
-            if (isExemptScheduler(this)) {
-                return origSet.apply(this, arguments);
-            }
-            if (state.speed > 1.0 && !state.guardActive) {
-                var eff = getEffectiveSpeed();
-                if (val >= 1) {
-                    return origSet.call(this, eff);
-                }
-                if (val > 0 && val < 1) {
-                    return origSet.call(this, shouldSkipAnimMode1() ? eff : (val * eff));
-                }
-            }
-            return origSet.apply(this, arguments);
-        };
-        wrappedSet.__smHooked = true;
-        proto.setTimeScale = wrappedSet;
-        state.hooks.cocosScheduler = true;
-    }
-
-    function computeGuardActive() {
+    // Pure pull-based Auto-Guard: derives live state directly from native PopupStore,
+    // stop_scheduler_set, minigame scenes, and BattleStage popups (zero push-counter leak).
+    function isGuardActive() {
         if (!state.autoGuard) return false;
-        if (state.sparkSelectDepth > 0) return true;
-        if (state.multiplayLobbyDepth > 0) return true;
+        if (isMiniGameScene()) return true;
         try {
             var sm = state.refs.SchedulerManager || G.SchedulerManager;
             if (sm && sm.stop_scheduler_set && sm.stop_scheduler_set.size > 0) {
@@ -832,9 +797,22 @@
             }
         } catch (_) {}
         try {
+            var ps = state.refs.PopupStore;
+            var CardSelBase = state.refs.GameCardSelectUIBase;
+            if (ps && Array.isArray(ps.popups) && CardSelBase) {
+                for (var i = 0; i < ps.popups.length; i++) {
+                    var p = ps.popups[i];
+                    if (p && !p.close_started && isValidObj(p.root) && (p instanceof CardSelBase)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (_) {}
+        try {
             var bs = state.refs.BattleStageInst;
             if (bs && !bs.terminated) {
                 if (bs.deck_ui && bs.deck_ui.select_popup &&
+                    !bs.deck_ui.select_popup.close_started &&
                     isValidObj(bs.deck_ui.select_popup.root || bs.deck_ui.select_popup)) {
                     return true;
                 }
@@ -847,9 +825,18 @@
         return false;
     }
 
+    // Returns desired global BoostSchedulerState rate, or null when vanilla Boost owns the rate
+    // (1.0x user speed, or Co-Op Multiplay server-forced speed under Auto-Guard).
+    function getDesiredBoostRate() {
+        if (state.autoGuard && isMultiplayForced()) return null;
+        if (state.speed <= 1.0) return null;
+        if (isGuardActive()) return 1.0;
+        return state.speed;
+    }
+
     function isMainReadyForSkip() {
         if (!state.mainLoaded) return false;
-        if (state.guardActive) return false;
+        if (isGuardActive()) return false;
         if (state.autoGuard && isMultiplayForced()) return false;
         try {
             if (G.SceneManager && typeof G.SceneManager.getCurrentSceneName === 'function') {
@@ -865,159 +852,129 @@
     }
 
     function shouldSkipCardWait() {
-        return (state.mode1 || state.mode2) && !state.guardActive && !(state.autoGuard && isMultiplayForced()) && state.mainLoaded;
+        return (state.mode1 || state.mode2) && !isGuardActive() && !(state.autoGuard && isMultiplayForced()) && state.mainLoaded;
     }
 
     function getEffectiveSpeed() {
-        if (state.guardActive) return 1.0;
+        if (state.autoGuard && isMultiplayForced()) {
+            try {
+                var b = state.refs.Boost || G.Boost;
+                if (b && typeof b.getEffectiveBaseRate === 'function') {
+                    return Math.max(1.0, Number(b.getEffectiveBaseRate()) || 1.0);
+                }
+            } catch (_) {}
+            return 1.0;
+        }
+        if (isGuardActive()) return 1.0;
         return state.speed;
     }
 
-    function normalizeBoostPausedSnapshots(sm) {
-        try {
-            var bs = sm && sm.boost_state;
-            var snaps = bs && bs.paused_target_snapshots;
-            if (!snaps) return;
-            if (typeof snaps.forEach === 'function') {
-                snaps.forEach(function (entry) {
-                    if (entry && typeof entry.relative_time_scale === 'number' && entry.relative_time_scale !== 0) {
-                        entry.relative_time_scale = 1;
-                    }
-                });
-            } else if (typeof snaps === 'object') {
-                var keys = Object.keys(snaps);
-                for (var i = 0; i < keys.length; i++) {
-                    var entry = snaps[keys[i]];
-                    if (entry && typeof entry.relative_time_scale === 'number' && entry.relative_time_scale !== 0) {
-                        entry.relative_time_scale = 1;
-                    }
-                }
-            }
-        } catch (_) {}
-    }
-
-    function applyScaleToAllSchedulers(target) {
-        var dir = cc.Director.getInstance();
-        if (!dir) return;
-
-        var mainSched = (typeof dir.getSchedulerByIndex === 'function')
-            ? dir.getSchedulerByIndex(0)
-            : dir.getScheduler();
-        if (mainSched && isValidObj(mainSched) && !isExemptScheduler(mainSched)) {
-            var cur = mainSched.getTimeScale();
-            if (cur > 0 && Math.abs(cur - target) > 0.001) {
-                setSchedulerScaleRaw(mainSched, target);
-            }
-        }
-
-        // Active Cocos scheduler if switched by tag (skip exempt tags 100/101/106!)
-        var activeSched = dir.getScheduler ? dir.getScheduler() : null;
-        if (activeSched && activeSched !== mainSched && isValidObj(activeSched) && !isExemptScheduler(activeSched)) {
-            var curAct = activeSched.getTimeScale();
-            if (curAct > 0 && Math.abs(curAct - target) > 0.001) {
-                setSchedulerScaleRaw(activeSched, target);
-            }
-        }
-
-        // Scale non-exempt tag schedulers (102 STORY, 103 PIECE, 104 TUTORIAL, 105 LIVEEVENT_BG)
-        if (typeof dir.getSchedulerByTag === 'function') {
-            for (var tIdx = 0; tIdx < SCALED_SC_TAGS.length; tIdx++) {
-                var tagSched = dir.getSchedulerByTag(SCALED_SC_TAGS[tIdx]);
-                if (tagSched && isValidObj(tagSched) && !isExemptScheduler(tagSched)) {
-                    var tCur = tagSched.getTimeScale();
-                    if (tCur > 0 && Math.abs(tCur - target) > 0.001) {
-                        setSchedulerScaleRaw(tagSched, target);
-                    }
-                }
-            }
-        }
-
-        var sm = state.refs.SchedulerManager || G.SchedulerManager;
-        if (sm) {
-            if (typeof sm.getAllResourceSchedulers === 'function') {
-                var resList = sm.getAllResourceSchedulers();
-                if (Array.isArray(resList)) {
-                    for (var i = 0; i < resList.length; i++) {
-                        var rs = resList[i];
-                        if (rs && isValidObj(rs) && !isExemptScheduler(rs)) {
-                            var rCur = rs.getTimeScale();
-                            if (rCur > 0 && Math.abs(rCur - target) > 0.001) {
-                                setSchedulerScaleRaw(rs, target);
-                            }
-                        }
-                    }
-                }
-            }
-            if (typeof sm.getStoryScheduler === 'function') {
-                var ss = sm.getStoryScheduler();
-                if (ss && isValidObj(ss) && !isExemptScheduler(ss)) {
-                    var sCur = typeof ss.getTimeScale === 'function' ? ss.getTimeScale() : 1;
-                    if (sCur > 0 && Math.abs(sCur - target) > 0.001) {
-                        setSchedulerScaleRaw(ss, target);
-                    }
-                }
-            }
-        }
-    }
-
-    function restoreVanillaBoostSpeed() {
-        var sm = state.refs.SchedulerManager || G.SchedulerManager;
-        var b = state.refs.Boost || G.Boost;
-        normalizeBoostPausedSnapshots(sm);
-        applyScaleToAllSchedulers(1.0);
-        // Reset boost_state.current_boost_rate to 1 so BoostSchedulerState.applyBoostRate(rate)
-        // never skips via (rate === prevRate) or divides normalized 1.0x schedulers by a stale prevRate!
-        try {
-            if (sm && sm.boost_state && typeof sm.boost_state.current_boost_rate === 'number') {
-                sm.boost_state.current_boost_rate = 1;
-            }
-        } catch (_) {}
-        try {
-            if (b && typeof b.applySpeedSetting === 'function') {
-                b.applySpeedSetting();
-            } else if (sm && typeof sm.restoreBoostRate === 'function' && b && typeof b.getEffectiveBaseRate === 'function') {
-                sm.restoreBoostRate(b.getEffectiveBaseRate());
-            } else if (b && typeof b.resetToBaseSpeed === 'function') {
-                b.resetToBaseSpeed();
-            }
-        } catch (_) {}
-    }
-
     var _inApplyScale = false;
+    var _smInApplyRate = false;
+
+    function applyBoostRateDirect(sm, rate) {
+        if (!sm || typeof sm.applyBoostRate !== 'function') return;
+        _smInApplyRate = true;
+        try {
+            sm.applyBoostRate(rate);
+        } catch (_) {
+        } finally {
+            _smInApplyRate = false;
+        }
+    }
+
     function applyTimeScaleNow() {
         if (_inApplyScale) return;
-        if (!cc || !cc.Director) return;
+        if (!G.cc || !cc.Director) return;
         _inApplyScale = true;
         try {
-            var guardNow = computeGuardActive();
+            var guardNow = isGuardActive();
             var guardChanged = (guardNow !== state.guardActive);
             state.guardActive = guardNow;
 
-            // In real-time Co-Op Multiplay with Auto-Guard enabled, normalize custom-scaled schedulers
-            // back to 1.0x first before letting Boost apply multi_battle_speed (prevents state.speed * 1.5x).
+            var sm = state.refs.SchedulerManager || G.SchedulerManager;
+            var b = state.refs.Boost || G.Boost;
+            var dir = cc.Director.getInstance();
+            if (!dir) return;
+
+            // Pre-boot fallback (before main modules / SchedulerManager load)
+            if (!sm || !sm.boost_state || typeof sm.applyBoostRate !== 'function') {
+                var preSched = (typeof dir.getSchedulerByIndex === 'function')
+                    ? dir.getSchedulerByIndex(0)
+                    : (typeof dir.getScheduler === 'function' ? dir.getScheduler() : null);
+                if (preSched && isValidObj(preSched)) {
+                    var preDesired = getDesiredBoostRate();
+                    if (preDesired != null && preDesired > 1.0) {
+                        var pCur = preSched.getTimeScale();
+                        if (pCur > 0 && Math.abs(pCur - preDesired) > 0.001) {
+                            preSched.setTimeScale(preDesired);
+                            state._preBootMainScaled = true;
+                        }
+                    } else if (state._preBootMainScaled) {
+                        var pCurReset = preSched.getTimeScale();
+                        if (pCurReset > 0 && Math.abs(pCurReset - 1.0) > 0.001) {
+                            preSched.setTimeScale(1.0);
+                        }
+                        state._preBootMainScaled = false;
+                    }
+                }
+                if (guardChanged) refreshUI();
+                return;
+            }
+
+            // Real-time Co-Op Multiplay under Auto-Guard: hand rate control cleanly back to vanilla Boost
             if (state.autoGuard && isMultiplayForced()) {
                 if (!state._wasMultiplayForced || state._wasCustomScaled) {
                     state._wasMultiplayForced = true;
                     state._wasCustomScaled = false;
-                    restoreVanillaBoostSpeed();
+                    var mpRate = (b && typeof b.getEffectiveBaseRate === 'function') ? b.getEffectiveBaseRate() : 1.0;
+                    applyBoostRateDirect(sm, mpRate);
                 }
                 if (guardChanged) refreshUI();
                 return;
             }
             state._wasMultiplayForced = false;
 
-            var target = getEffectiveSpeed();
-            var dir = cc.Director.getInstance();
-            if (!dir) return;
-
-            // If user speed is 1.0 and not transitioning out of custom speed, let vanilla Boost manage 1x/2x auto
-            if (state.speed === 1.0 && !state._wasCustomScaled) {
+            var desired = getDesiredBoostRate();
+            if (desired == null) {
+                // User is at 1.0x: when transitioning down from custom speed, smoothly restore vanilla Boost rate
+                // through BoostSchedulerState (preserving relative slow-mo, target_stop_states & pause snapshots)
+                if (state._wasCustomScaled) {
+                    state._wasCustomScaled = false;
+                    var vanillaRate = (b && typeof b.getEffectiveBaseRate === 'function') ? b.getEffectiveBaseRate() : 1.0;
+                    applyBoostRateDirect(sm, vanillaRate);
+                }
                 if (guardChanged) refreshUI();
                 return;
             }
-            state._wasCustomScaled = (state.speed > 1.0);
 
-            applyScaleToAllSchedulers(target);
+            state._wasCustomScaled = true;
+
+            var curBoostRate = (typeof sm.boost_state.current_boost_rate === 'number')
+                ? sm.boost_state.current_boost_rate
+                : 1.0;
+            if (Math.abs(curBoostRate - desired) > 0.001) {
+                applyBoostRateDirect(sm, desired);
+            }
+
+            // Targeted mainSched drift repair for the 3 legacy UI scripts (character_list_savedata, damage_ui, page_gacha)
+            // that directly call dir.getSchedulerByIndex(0).setTimeScale(1), strictly preserving 0 pauses,
+            // <1 slow-mo, target_stop_states, paused_target_snapshots, and tutorial force-preset cinematics.
+            if (desired > 1.0 &&
+                !sm.boost_state.paused_target_snapshots &&
+                (!sm.stop_scheduler_set || sm.stop_scheduler_set.size === 0) &&
+                !(G.TutorialSceneManager && G.TutorialSceneManager.is_during_force_preset_cinematic)) {
+                var mainSched = (typeof dir.getSchedulerByIndex === 'function')
+                    ? dir.getSchedulerByIndex(0)
+                    : null;
+                if (mainSched && isValidObj(mainSched) &&
+                    (!sm.boost_state.target_stop_states || !sm.boost_state.target_stop_states.has(mainSched))) {
+                    var mCur = mainSched.getTimeScale();
+                    if (Math.abs(mCur - 1.0) < 0.001) {
+                        mainSched.setTimeScale(sm.boost_state.current_boost_rate);
+                    }
+                }
+            }
 
             if (guardChanged) refreshUI();
         } catch (_) {
@@ -1028,18 +985,8 @@
 
     function setUserSpeed(spd) {
         var clamped = Math.max(1.0, Math.min(10.0, Math.round(spd * 2) / 2));
-        var prev = state.speed;
         state.speed = clamped;
-        if (prev > 1.0 && clamped === 1.0) {
-            // Normalize paused_target_snapshots & non-paused schedulers back to 1.0x first,
-            // then restore vanilla Boost speed (including Chaos Acceleration 5.0x) via applySpeedSetting().
-            state._wasCustomScaled = false;
-            if (!(state.autoGuard && isMultiplayForced()) && cc && cc.Director) {
-                restoreVanillaBoostSpeed();
-            }
-        } else {
-            applyTimeScaleNow();
-        }
+        applyTimeScaleNow();
         saveConfig();
         refreshUI();
     }
@@ -1228,23 +1175,12 @@
 
     // -------------------------------------------------------------------------
     // Cocos2d-x Native Action Tween Compression (Mode 1 UI / Out-of-Battle Skip)
+    // DelayTime is intentionally excluded to avoid turning RepeatForever(DelayTime, CallFunc)
+    // loops (e.g. encounter_reveal_ui.js:554) into 100Hz busy loops.
     // -------------------------------------------------------------------------
-    function isMiniGameScene() {
-        try {
-            var sm = G.SceneManager;
-            if (!sm) return false;
-            if (sm.isMiniGameNow) return true;
-            if (typeof sm.getCurrentSceneName === 'function') {
-                var sname = sm.getCurrentSceneName();
-                if (sname === 'rhythm_game' || sname === 'tycoon_rooty') return true;
-            }
-        } catch (_) {}
-        return false;
-    }
-
     function installCocosActionHooks() {
         if (state.hooks.cocosActions || !G.cc) return;
-        var actionNames = ['DelayTime', 'FadeIn', 'FadeOut', 'MoveTo', 'MoveBy', 'ScaleTo', 'ScaleBy'];
+        var actionNames = ['FadeIn', 'FadeOut', 'MoveTo', 'MoveBy', 'ScaleTo', 'ScaleBy'];
         var hookedAny = false;
         for (var i = 0; i < actionNames.length; i++) {
             var cls = cc[actionNames[i]];
@@ -1294,7 +1230,7 @@
         var proto = BoostClass.prototype;
         var ok = true;
 
-        // 1) Optional legacy server speed-index guard (removed upstream in 1.0.885 protocol/cmd.js & boost.js)
+        // 1) Optional legacy server speed-index guard (removed upstream in 1.0.885)
         var origCheckServer = proto.checkUpdateServerSpeedIdx;
         if (typeof origCheckServer === 'function') {
             proto.checkUpdateServerSpeedIdx = async function () {
@@ -1320,47 +1256,31 @@
             };
         }
 
-        // 2) Prevent game resets / unboost locks from wiping global custom speed (1.0.885 BoostClass methods)
-        var requiredMethodNames = ['notifySettingsChanged', 'resetToBaseSpeed', 'resetSpeed', 'setCustomTimescale', 'applySpeedSetting'];
-        for (var i = 0; i < requiredMethodNames.length; i++) {
-            (function (mName) {
-                var origFn = proto[mName];
-                if (typeof origFn !== 'function') {
-                    recordHookMissing('Boost', mName);
-                    ok = false;
-                    return;
+        // 2) Single-authority base rate hook: Boost.applySpeedSetting / notifySettingsChanged /
+        //    setCustomTimescale / resetToBaseSpeed all query getEffectiveBaseRate() (boost.js:411).
+        var origGetEffectiveBaseRate = proto.getEffectiveBaseRate;
+        if (typeof origGetEffectiveBaseRate === 'function') {
+            proto.getEffectiveBaseRate = function () {
+                var desired = getDesiredBoostRate();
+                if (desired != null) {
+                    return desired;
                 }
-                proto[mName] = function () {
-                    var res = origFn.apply(this, arguments);
-                    if (state.speed > 1.0) {
-                        applyTimeScaleNow();
-                    }
-                    return res;
-                };
-            })(requiredMethodNames[i]);
+                return origGetEffectiveBaseRate.apply(this, arguments);
+            };
+        } else {
+            recordHookMissing('Boost', 'getEffectiveBaseRate');
+            ok = false;
         }
 
-        // Optional legacy BoostClass reset methods for backward compatibility
-        var legacyMethodNames = ['resetCustomTimescale', 'resetAllTimescale', 'setEntireTimeScale'];
-        for (var j = 0; j < legacyMethodNames.length; j++) {
-            (function (mName) {
-                var origFn = proto[mName];
-                if (typeof origFn === 'function') {
-                    proto[mName] = function () {
-                        var res = origFn.apply(this, arguments);
-                        if (state.speed > 1.0) {
-                            applyTimeScaleNow();
-                        }
-                        return res;
-                    };
-                }
-            })(legacyMethodNames[j]);
+        if (typeof proto.applySpeedSetting !== 'function') {
+            recordHookMissing('Boost', 'applySpeedSetting');
+            ok = false;
         }
 
         var origEscalate = proto.escalateSpeed;
         if (typeof origEscalate === 'function') {
             proto.escalateSpeed = async function () {
-                if (state.speed > 1.0 && !(state.autoGuard && isMultiplayForced())) {
+                if (getDesiredBoostRate() != null) {
                     applyTimeScaleNow();
                     return;
                 }
@@ -1386,116 +1306,118 @@
         var proto = cls.prototype;
         var ok = true;
 
-        // Retroactively exempt any createCCScheduler pool entries created before installAllMainModuleHooks
-        if (inst && Array.isArray(inst.scheduler_pool)) {
-            for (var pIdx = 0; pIdx < inst.scheduler_pool.length; pIdx++) {
-                var entry = inst.scheduler_pool[pIdx];
-                if (entry && entry.scheduler && isValidObj(entry.scheduler)) {
-                    markExemptScheduler(entry.scheduler);
-                    setSchedulerScaleRaw(entry.scheduler, 1);
-                }
-            }
-        }
-
-        // Mark all createCCScheduler instances (IgnoreTimeScale CFX, UI handlers, ListView inertia) exempt at 1x
-        var origCreateCC = proto.createCCScheduler;
-        if (typeof origCreateCC === 'function') {
-            proto.createCCScheduler = function () {
-                var prevBypass = _internalScaleBypass;
-                _internalScaleBypass = true;
-                var sched;
-                try {
-                    sched = origCreateCC.apply(this, arguments);
-                } finally {
-                    _internalScaleBypass = prevBypass;
-                }
-                if (sched) {
-                    markExemptScheduler(sched);
-                    setSchedulerScaleRaw(sched, 1);
-                }
-                return sched;
-            };
-        } else {
-            recordHookMissing('SchedulerManager', 'createCCScheduler');
-            ok = false;
-        }
-
-        var origSwitch = proto.switchCCSchedulerByTag;
-        if (typeof origSwitch === 'function') {
-            proto.switchCCSchedulerByTag = function () {
-                var sched = origSwitch.apply(this, arguments);
-                if (state.speed > 1.0) applyTimeScaleNow();
-                return sched;
-            };
-        } else {
-            recordHookMissing('SchedulerManager', 'switchCCSchedulerByTag');
-            ok = false;
-        }
-
-        var origGetRes = proto.getResourceScheduler;
-        if (typeof origGetRes === 'function') {
-            proto.getResourceScheduler = function () {
-                var resObj = origGetRes.apply(this, arguments);
-                var sched = resObj && resObj.scheduler;
-                if (state.speed > 1.0 && sched && isValidObj(sched) &&
-                    !state.guardActive && !(state.autoGuard && isMultiplayForced()) && !isExemptScheduler(sched)) {
-                    var cur = sched.getTimeScale();
-                    if (cur !== 0) {
-                        setSchedulerScaleRaw(sched, getEffectiveSpeed());
+        // If pre-boot scaled mainSched before BoostSchedulerState existed, normalize mainSched
+        // back to current_boost_rate so BoostSchedulerState.applyBoostRate(cur / prev * next) never squares it!
+        if (state._preBootMainScaled) {
+            state._preBootMainScaled = false;
+            try {
+                if (G.cc && cc.Director) {
+                    var dir = cc.Director.getInstance();
+                    var ms0 = (typeof dir.getSchedulerByIndex === 'function') ? dir.getSchedulerByIndex(0) : null;
+                    if (ms0 && isValidObj(ms0)) {
+                        var baseRate = (inst && inst.boost_state && typeof inst.boost_state.current_boost_rate === 'number')
+                            ? inst.boost_state.current_boost_rate
+                            : 1;
+                        ms0.setTimeScale(baseRate);
                     }
                 }
-                return resObj;
-            };
-        } else {
-            recordHookMissing('SchedulerManager', 'getResourceScheduler');
-            ok = false;
+            } catch (_) {}
         }
 
-        var origAddRes = proto.addNewResourceScheduler;
-        if (typeof origAddRes === 'function') {
-            proto.addNewResourceScheduler = function () {
-                var sched = origAddRes.apply(this, arguments);
-                if (state.speed > 1.0 && sched && isValidObj(sched) &&
-                    !state.guardActive && !(state.autoGuard && isMultiplayForced()) && !isExemptScheduler(sched)) {
-                    var cur = sched.getTimeScale();
-                    if (cur !== 0) {
-                        setSchedulerScaleRaw(sched, getEffectiveSpeed());
+        // Single-authority hooks on 1.0.885 BoostSchedulerState entry points (scheduler_manager.js:165, 175, 568)
+        var origApplyBoostRate = proto.applyBoostRate;
+        if (typeof origApplyBoostRate === 'function') {
+            proto.applyBoostRate = function (rate) {
+                if (!_smInApplyRate) {
+                    var desired = getDesiredBoostRate();
+                    if (desired != null) {
+                        var args = Array.prototype.slice.call(arguments);
+                        args[0] = desired;
+                        return origApplyBoostRate.apply(this, args);
                     }
                 }
-                return sched;
+                return origApplyBoostRate.apply(this, arguments);
             };
         } else {
-            recordHookMissing('SchedulerManager', 'addNewResourceScheduler');
+            recordHookMissing('SchedulerManager', 'applyBoostRate');
             ok = false;
         }
 
-        // Guard resetAllTimeScale, closeBattlePopup, and 1.0.885 BoostSchedulerState rate transitions
-        // (prevents fractional target.getTimeScale() / oldRate * newRate < 1 slow-motion false positives)
-        var resetMethods = [
-            'resetAllTimeScale',
-            'closeBattlePopup',
-            'applyBoostRate',
-            'restoreBoostRate',
-            'startStoryScheduler',
-            'startDefaultScheduler',
-        ];
-        for (var i = 0; i < resetMethods.length; i++) {
-            (function (mName) {
-                var origFn = proto[mName];
-                if (typeof origFn !== 'function') {
-                    recordHookMissing('SchedulerManager', mName);
-                    ok = false;
-                    return;
+        var origRestoreBoostRate = proto.restoreBoostRate;
+        if (typeof origRestoreBoostRate === 'function') {
+            proto.restoreBoostRate = function (rate) {
+                if (!_smInApplyRate) {
+                    var desired = getDesiredBoostRate();
+                    if (desired != null) {
+                        var args = Array.prototype.slice.call(arguments);
+                        args[0] = desired;
+                        return origRestoreBoostRate.apply(this, args);
+                    }
                 }
-                proto[mName] = function () {
-                    var res = origFn.apply(this, arguments);
-                    if (state.speed > 1.0) applyTimeScaleNow();
-                    return res;
-                };
-            })(resetMethods[i]);
+                return origRestoreBoostRate.apply(this, arguments);
+            };
+        } else {
+            recordHookMissing('SchedulerManager', 'restoreBoostRate');
+            ok = false;
+        }
+
+        var origResetAllTimeScale = proto.resetAllTimeScale;
+        if (typeof origResetAllTimeScale === 'function') {
+            proto.resetAllTimeScale = function () {
+                var res = origResetAllTimeScale.apply(this, arguments);
+                var desired = getDesiredBoostRate();
+                if (desired != null && desired !== 1) {
+                    applyBoostRateDirect(this, desired);
+                }
+                return res;
+            };
+        } else {
+            recordHookMissing('SchedulerManager', 'resetAllTimeScale');
+            ok = false;
         }
 
         if (ok) state.hooks.scheduler = true;
+    }
+
+    var _curtainCutinModeDepth = 0;
+    var _activeCurtainLockDeferred = null;
+    var _captureCurtainLockSleep = false;
+
+    function installTssWallClockAccessors(fwInst, rawDtGetter) {
+        if (!fwInst || fwInst.__smTssAccessorsInstalled) return;
+        fwInst.__smTssAccessorsInstalled = true;
+        var fields = ['tss_elapsed', 'tss_get_report_data2_elapsed'];
+        for (var i = 0; i < fields.length; i++) {
+            (function (fieldName) {
+                var backingVal = (typeof fwInst[fieldName] === 'number') ? fwInst[fieldName] : 0;
+                try {
+                    Object.defineProperty(fwInst, fieldName, {
+                        configurable: true,
+                        enumerable: true,
+                        get: function () { return backingVal; },
+                        set: function (val) {
+                            var ctx = rawDtGetter();
+                            if (ctx.active && state.speed > 1.0 &&
+                                typeof val === 'number' && val > backingVal && ctx.rawDt > 0) {
+                                // Intercept scaled `this.tss_* = this.tss_* + v3` BEFORE the >= 5 / >= 60 threshold check!
+                                backingVal = backingVal + ctx.rawDt;
+                                return;
+                            }
+                            backingVal = val;
+                        }
+                    });
+                } catch (_) {}
+            })(fields[i]);
+        }
+    }
+
+    function sleepWallClock(ms) {
+        if (typeof G.sleep === 'function') {
+            return G.sleep(ms);
+        }
+        return new Promise(function (resolve) {
+            setTimeout(function () { resolve(ms); }, ms);
+        });
     }
 
     function hookFrameworkModule(mod) {
@@ -1506,47 +1428,70 @@
             var proto = FramworkClass.prototype;
 
             // Anti-Detection: Keep Xcent TSS heartbeat timers advancing by unscaled 1x wall-clock dt
+            // BEFORE Framework.doAfterDraw checks `>= 5s` / `>= 60s` and resets to 0 (framework.js:192-238).
             var origAfterDraw = proto.doAfterDraw;
+            var tssCtx = { active: false, rawDt: 0 };
+            var getTssCtx = function () { return tssCtx; };
             proto.doAfterDraw = function () {
-                var prevTss = this.tss_elapsed || 0;
-                var prevRep2 = this.tss_get_report_data2_elapsed || 0;
-                var res = origAfterDraw.apply(this, arguments);
+                installTssWallClockAccessors(this, getTssCtx);
+                var rawDt = 0;
                 try {
-                    if (state.speed > 1.0 && cc && cc.Director) {
-                        var rawDt = cc.Director.getInstance().getDeltaTime();
-                        if (typeof this.tss_elapsed === 'number' && this.tss_elapsed > prevTss) {
-                            this.tss_elapsed = prevTss + rawDt;
-                        }
-                        if (typeof this.tss_get_report_data2_elapsed === 'number' && this.tss_get_report_data2_elapsed > prevRep2) {
-                            this.tss_get_report_data2_elapsed = prevRep2 + rawDt;
-                        }
+                    if (G.cc && cc.Director) {
+                        rawDt = cc.Director.getInstance().getDeltaTime();
                     }
                 } catch (_) {}
-                return res;
+                tssCtx.active = true;
+                tssCtx.rawDt = (typeof rawDt === 'number' && rawDt > 0) ? rawDt : 0;
+                try {
+                    return origAfterDraw.apply(this, arguments);
+                } finally {
+                    tssCtx.active = false;
+                    tssCtx.rawDt = 0;
+                }
             };
         } else {
             recordHookMissing('Framework', 'doAfterDraw');
             ok = false;
         }
 
-        // Scoped timeSleep compression:
-        //   1) Card exhibit / discard waits in Mode 1 & Mode 2 (ms > 1 -> 1ms)
-        //   2) Enemy initial & wave entrance waits in Mode 1 (ms > 1 -> 1ms)
-        //   3) Player / Monster / Mercenary skill tail & camera waits in Mode 1 (ms > 55 -> 1ms,
-        //      preserving FRAME_RATE=16.67ms and 200x timeSleep(50) 10s action-block safety loops!)
+        // Scoped timeSleep control:
+        //   1) CURTAIN cutin LOCK_CUTIN release binding (exact 1:1 FrameworkFlags push/pop balance)
+        //   2) Wall-clock preservation for BattleLogic 10s/3s watchdogs (waitForPendingActionDisplays / MainPhaseAutoAvailable)
+        //   3) Strictly ms > 55 compression for card/enemy/skill waits (preserving FRAME_RATE=16.67ms & 200x timeSleep(50) safety loops!)
         if (typeof G.timeSleep === 'function') {
             if (!G.timeSleep.__smHooked) {
                 var origTimeSleep = G.timeSleep;
                 var wrappedTimeSleep = function (ms, owner) {
+                    if (_captureCurtainLockSleep && _activeCurtainLockDeferred) {
+                        _captureCurtainLockSleep = false;
+                        return _activeCurtainLockDeferred.promise;
+                    }
                     if (typeof ms === 'number') {
-                        if (state.cardWaitSkipDepth > 0 && shouldSkipCardWait() && ms > 1) {
-                            return origTimeSleep.call(this, 1, owner);
+                        if (ms === 100 && getEffectiveSpeed() > 1.0) {
+                            if (state.wallClockWatchdogDepth > 0) {
+                                return sleepWallClock(ms);
+                            }
+                            if (state.mainPhaseAutoWatchdogDepth > 0) {
+                                try {
+                                    var bs = state.refs.BattleStageInst;
+                                    var lg = bs && bs.logic;
+                                    if (lg && typeof lg.getCurrActionBlockAll === 'function' &&
+                                        lg.getCurrActionBlockAll().length === 0) {
+                                        return sleepWallClock(ms);
+                                    }
+                                } catch (_) {}
+                            }
                         }
-                        if (state.enemyEnterSkipDepth > 0 && shouldSkipAnimMode1() && ms > 1) {
-                            return origTimeSleep.call(this, 1, owner);
-                        }
-                        if (state.mode1SkillSkipDepth > 0 && shouldSkipAnimMode1() && ms > 55) {
-                            return origTimeSleep.call(this, 1, owner);
+                        if (ms > 55) {
+                            if (state.cardWaitSkipDepth > 0 && shouldSkipCardWait()) {
+                                return origTimeSleep.call(this, 1, owner);
+                            }
+                            if (state.enemyEnterSkipDepth > 0 && shouldSkipAnimMode1()) {
+                                return origTimeSleep.call(this, 1, owner);
+                            }
+                            if (state.mode1SkillSkipDepth > 0 && shouldSkipAnimMode1()) {
+                                return origTimeSleep.call(this, 1, owner);
+                            }
                         }
                     }
                     return origTimeSleep.apply(this, arguments);
@@ -1576,9 +1521,22 @@
             if (shouldSkipAnimMode1()) {
                 return undefined;
             }
-            // Let Effect.playCutin schedule its own scaled timeSleep(v1.getPlayTime()) first (effect.js:152)
-            var cutin = origPlayCutin.apply(this, arguments);
-            if (cutin && state.curtainCutinScaleDepth > 0 && !shouldSkipAnimMode1() && getEffectiveSpeed() > 1.0 && !cutin.__smCutinScaled) {
+            // Only scale wall-clock CURTAIN cutins (aninode_component_united.js:2216-2250);
+            // NEVER patch getPlayTime() for TRANSPARENT cutins (which await scaled timeSleep(getPlayTime())
+            // at L2064 and would suffer N*N double-truncation!).
+            var inCurtain = (_curtainCutinModeDepth > 0 && getEffectiveSpeed() > 1.0);
+            var cutin;
+            if (inCurtain && _activeCurtainLockDeferred) {
+                _captureCurtainLockSleep = true;
+                try {
+                    cutin = origPlayCutin.apply(this, arguments);
+                } finally {
+                    _captureCurtainLockSleep = false;
+                }
+            } else {
+                cutin = origPlayCutin.apply(this, arguments);
+            }
+            if (cutin && inCurtain && !cutin.__smCutinScaled) {
                 cutin.__smCutinScaled = true;
                 if (typeof cutin.getPlayTime === 'function') {
                     var origGetPlayTime = cutin.getPlayTime;
@@ -1625,72 +1583,88 @@
             return;
         }
         var proto = cls.prototype;
+        var ActionBase = mod.ActionBase;
         var ok = true;
 
-        // 1) Fix vanilla N*N double-scaling bug for resource-scheduled ActionBase items
+        // 1) Zero-copy fix for vanilla S^2 double-scaling bug in ActionManager.update (action_manager.js:148):
+        //    Bracket origUpdate with current scheduler scale and normalize top-level resource-scheduled
+        //    ActionBase.update(dt) by dividing out _amCurScale (also fixes vanilla Boost 2x / Chaos 5x!).
+        var _amInUpdate = false;
+        var _amCurScale = 1;
+        var _amDirSched = null;
+        var _amActDepth = 0;
+
         var origUpdate = proto.update;
         if (typeof origUpdate === 'function') {
             proto.update = function (scaledDt) {
-                var eff = getEffectiveSpeed();
-                if (state.speed > 1.0 && eff > 1.0 && !(state.autoGuard && isMultiplayForced()) && Array.isArray(this.elements)) {
-                    // Temporarily normalize resource scheduler multiplication inside ActionManager.update
-                    var rawDt = 0;
+                var rawDt = 0;
+                var dirSched = null;
+                try {
+                    if (G.cc && cc.Director) {
+                        var dir = cc.Director.getInstance();
+                        rawDt = dir.getDeltaTime();
+                        dirSched = dir.getScheduler();
+                    }
+                } catch (_) {}
+                var curScale = 1;
+                if (typeof scaledDt === 'number' && scaledDt > 0 && typeof rawDt === 'number' && rawDt > 0) {
+                    curScale = scaledDt / rawDt;
+                } else {
                     try {
-                        if (cc && cc.Director) {
-                            rawDt = cc.Director.getInstance().getDeltaTime();
-                        }
+                        var sm = state.refs.SchedulerManager || G.SchedulerManager;
+                        var curS = (sm && typeof sm.getCurrentCCScheduler === 'function') ? sm.getCurrentCCScheduler() : dirSched;
+                        if (curS && typeof curS.getTimeScale === 'function') curScale = curS.getTimeScale();
                     } catch (_) {}
-                    if (!(typeof rawDt === 'number' && rawDt > 0)) {
-                        rawDt = scaledDt / eff;
-                    }
-                    var now = Date.now();
-                    var wallDt = (now - this.before_time) / 1000;
-                    this.before_time = now;
-                    var snapshot = this.elements.slice();
-                    var dirSched = null;
-                    try { dirSched = cc.Director.getInstance().getScheduler(); } catch (_) {}
-
-                    for (var i = 0; i < snapshot.length; i++) {
-                        var act = snapshot[i];
-                        if (!act || !isValidObj(act.getTarget()) || act.isFinished()) continue;
-                        if (act.scheduler) {
-                            if (act.scheduler !== dirSched) {
-                                var sScale = 1;
-                                try { sScale = act.scheduler.getTimeScale() ?? 1; } catch (_) {}
-                                // Single-scaled: rawDt * sScale (instead of scaledDt * sScale = N*N*rawDt!)
-                                act.update(rawDt * sScale);
-                            } else {
-                                act.update(scaledDt);
-                            }
-                        } else if (act.ignore_timescale) {
-                            act.update(wallDt);
-                        } else {
-                            act.update(scaledDt);
-                        }
-                    }
-
-                    this.elements = this.elements.filter(function (a) {
-                        if (!isValidObj(a.getTarget())) {
-                            if (a.end_delegate != null) a.end_delegate();
-                            if (a.resolve_delegate != null) a.resolve_delegate();
-                            return false;
-                        }
-                        return !a.isFinished();
-                    });
-                    return;
                 }
-                return origUpdate.apply(this, arguments);
+                var prevIn = _amInUpdate;
+                var prevScale = _amCurScale;
+                var prevDir = _amDirSched;
+                _amInUpdate = true;
+                _amCurScale = (typeof curScale === 'number' && isFinite(curScale) && curScale > 0) ? curScale : 1;
+                _amDirSched = dirSched;
+                try {
+                    return origUpdate.apply(this, arguments);
+                } finally {
+                    _amInUpdate = prevIn;
+                    _amCurScale = prevScale;
+                    _amDirSched = prevDir;
+                }
             };
         } else {
             recordHookMissing('ActionManager', 'update');
             ok = false;
         }
 
-        // 2) Mode 1: Compress non-looping custom UI tweens (including Action_SEQ/SPAWN & slide_in_ui recovery)
+        if (ActionBase && ActionBase.prototype && typeof ActionBase.prototype.update === 'function') {
+            if (!ActionBase.prototype.update.__smActionScaleFixed) {
+                var origActUpdate = ActionBase.prototype.update;
+                var wrappedActUpdate = function (dt) {
+                    var adjDt = dt;
+                    if (_amInUpdate && _amActDepth === 0 && this.scheduler && this.scheduler !== _amDirSched &&
+                        typeof dt === 'number' && _amCurScale > 0 && Math.abs(_amCurScale - 1) > 0.0001) {
+                        adjDt = dt / _amCurScale;
+                    }
+                    _amActDepth++;
+                    try {
+                        return origActUpdate.call(this, adjDt);
+                    } finally {
+                        _amActDepth--;
+                    }
+                };
+                wrappedActUpdate.__smActionScaleFixed = true;
+                ActionBase.prototype.update = wrappedActUpdate;
+            }
+        } else {
+            recordHookMissing('ActionBase', 'update');
+            ok = false;
+        }
+
+        // 2) Mode 1: Compress non-looping custom UI tweens (including Action_SEQ/SPAWN & slide_in_ui recovery),
+        //    never compressing minigame timelines/notes.
         var origAdd = proto.add;
         if (typeof origAdd === 'function') {
             proto.add = function (action, target, key, ignoreTs) {
-                if (shouldSkipAnimMode1() && action && !action.dont_terminate) {
+                if (shouldSkipAnimMode1() && !isMiniGameScene() && action && !action.dont_terminate) {
                     var isSlideInRecovery = (typeof key === 'string' && key.indexOf('slide') >= 0 && key.indexOf('out') < 0);
                     if (!ignoreTs || isSlideInRecovery) {
                         compressActionDurationTree(action, 0.015);
@@ -1774,19 +1748,20 @@
             var tl = origLoadTimeline.apply(this, arguments);
             if (tl && !tl.__smWrapped) {
                 tl.__smWrapped = true;
+                if (typeof tl.getTimeSpeed === 'function') {
+                    try {
+                        var initSpd = tl.getTimeSpeed();
+                        if (typeof initSpd === 'number' && initSpd > 0) tl._smBaseTimeSpeed = initSpd;
+                    } catch (_) {}
+                }
                 if (typeof tl.gotoFrameAndPlay === 'function') {
                     var origGoto = tl.gotoFrameAndPlay;
                     tl.gotoFrameAndPlay = function () {
-                        // Only fast-forward non-looping UI transition timelines in Mode 1;
-                        // always reset setTimeSpeed(1) when reused for looping or outside Mode 1!
-                        var isLoop = false;
-                        if (arguments.length === 1) {
-                            isLoop = true; // Cocos ActionTimeline::gotoFrameAndPlay(startIndex) defaults loop=true
-                        } else if (arguments.length >= 2 && typeof arguments[arguments.length - 1] === 'boolean') {
-                            isLoop = arguments[arguments.length - 1];
-                        }
+                        // Cocos ActionTimeline::gotoFrameAndPlay defaults loop = true unless final arg === false.
+                        var isLoop = !(arguments.length >= 2 && arguments[arguments.length - 1] === false);
                         if (typeof this.setTimeSpeed === 'function') {
-                            try { this.setTimeSpeed((shouldSkipAnimMode1() && !isLoop) ? 16 : 1); } catch (_) {}
+                            var baseSpd = (typeof this._smBaseTimeSpeed === 'number' && this._smBaseTimeSpeed > 0) ? this._smBaseTimeSpeed : 1;
+                            try { this.setTimeSpeed((shouldSkipAnimMode1() && !isMiniGameScene() && !isLoop) ? 16 : baseSpd); } catch (_) {}
                         }
                         return origGoto.apply(this, arguments);
                     };
@@ -1796,7 +1771,8 @@
                     tl.play = function (animName, loop) {
                         var isLoop = (loop !== false);
                         if (typeof this.setTimeSpeed === 'function') {
-                            try { this.setTimeSpeed((shouldSkipAnimMode1() && !isLoop) ? 16 : 1); } catch (_) {}
+                            var baseSpd = (typeof this._smBaseTimeSpeed === 'number' && this._smBaseTimeSpeed > 0) ? this._smBaseTimeSpeed : 1;
+                            try { this.setTimeSpeed((shouldSkipAnimMode1() && !isMiniGameScene() && !isLoop) ? 16 : baseSpd); } catch (_) {}
                         }
                         return origPlay.apply(this, arguments);
                     };
@@ -1844,8 +1820,16 @@
 
     function shouldSuppressMode1SlideOut(stage, arg0) {
         if (!shouldSkipAnimMode1() || state.mode1SkillSkipDepth <= 0) return false;
-        if (!stage || stage.terminated || stage.fatal_end) return false;
-        if (arg0 && (arg0.reward_flag || arg0.fatal || arg0.pre_lose)) return false;
+        if (!stage || stage.terminated || stage.fatal_end || stage.is_game_end ||
+            stage.victory_occurred || stage.victory_occured || stage._smTerminalSlideOutDepth > 0) {
+            return false;
+        }
+        if (stage.logic && stage.logic.work_table && stage.logic.work_table.game_end) return false;
+        if ((G.StoryManager && G.StoryManager.curr_story) ||
+            (G.TutorialSceneManager && G.TutorialSceneManager.is_during_force_preset_cinematic)) {
+            return false;
+        }
+        if (arg0 && (arg0.reward_flag || arg0.fatal || arg0.pre_lose || arg0.from_force_preset)) return false;
         return true;
     }
 
@@ -1892,6 +1876,14 @@
             (stage.logic && stage.logic.work_table && Number(stage.logic.work_table.action_tutorial) > 0)
         );
 
+        if (!onlyDmg) {
+            try {
+                if (G.TutorialSceneManager) {
+                    G.TutorialSceneManager.is_during_force_preset_cinematic = false;
+                }
+            } catch (_) {}
+        }
+
         stage.ui_state = STAGE_UI_IDLE;
 
         // 1. Unit touch unblock (battle_stage.js:15004), respecting tutorial UI lock
@@ -1930,6 +1922,9 @@
         //    strictly guarding raw `_blocked` release against enemy turn / turnover / game end / tutorial / error / AutoSystem.
         if (!onlyDmg && stage.deck_ui && isValidObj(stage.deck_ui)) {
             stage.deck_ui.is_partner_skill = false;
+            if (typeof stage.deck_ui.setUIPosition === 'function') {
+                try { stage.deck_ui.setUIPosition(); } catch (_) {}
+            }
             if (arg0 == null || arg0.with_deck !== false) {
                 if (stage.card_cfx_root && isValidObj(stage.card_cfx_root) &&
                     typeof stage.card_cfx_root.setVisible === 'function') {
@@ -1983,6 +1978,9 @@
                     }
                     if (epDrifted) {
                         epUI.initData(deck, true, false, true);
+                    }
+                    if (typeof epUI.checkAvailable === 'function') {
+                        epUI.checkAvailable();
                     }
                 }
             } catch (_) {}
@@ -2115,17 +2113,16 @@
             return proto[name];
         }
 
-        // Track live BattleStage instance & Spark selection popups for Auto-Guard
+        // Authoritative synchronous card dispatch tracking helpers (shared across BattleStage, BattleCardDeckUI & BattleLogic)
+        // Track live BattleStage instance on Spark selection popups (Auto-Guard itself is now pure pull-based via PopupStore)
         var origProcSpark = mustFn('procActionSelectSpark');
         if (origProcSpark) {
             proto.procActionSelectSpark = async function () {
                 state.refs.BattleStageInst = this;
-                state.sparkSelectDepth++;
                 applyTimeScaleNow();
                 try {
                     return await origProcSpark.apply(this, arguments);
                 } finally {
-                    if (state.sparkSelectDepth > 0) state.sparkSelectDepth--;
                     applyTimeScaleNow();
                 }
             };
@@ -2135,13 +2132,73 @@
         if (origProcRSpark) {
             proto.procActionSelectRSpark = async function () {
                 state.refs.BattleStageInst = this;
-                state.sparkSelectDepth++;
                 applyTimeScaleNow();
                 try {
                     return await origProcRSpark.apply(this, arguments);
                 } finally {
-                    if (state.sparkSelectDepth > 0) state.sparkSelectDepth--;
                     applyTimeScaleNow();
+                }
+            };
+        }
+
+        // Guard BattleStage.command(TRY_USE_CARD) & onUseCard early-return/deferral paths so
+        // deck_ui.before_use_card_id never strands subsequent queued cards in waitLastCardResponse(100000).
+        var origStageCommand = mustFn('command');
+        if (origStageCommand) {
+            proto.command = function (cmd, params) {
+                state.refs.BattleStageInst = this;
+                if (cmd === GAME_CMD_TRY_USE_CARD && params && params.card && params.card.id != null) {
+                    var beforeCnt = this._smOnUseCardCount || 0;
+                    var res = origStageCommand.apply(this, arguments);
+                    if ((this._smOnUseCardCount || 0) === beforeCnt) {
+                        releaseUnlaunchedCard(this.deck_ui, params.card.id);
+                    }
+                    return res;
+                }
+                return origStageCommand.apply(this, arguments);
+            };
+        }
+
+        var origOnUseCard = mustFn('onUseCard');
+        if (origOnUseCard) {
+            proto.onUseCard = function (card) {
+                state.refs.BattleStageInst = this;
+                this._smOnUseCardCount = (this._smOnUseCardCount || 0) + 1;
+                var lg = this.logic;
+                var beforeUseCnt = (lg && lg._smUseCardCount) || 0;
+                var res = origOnUseCard.apply(this, arguments);
+                if (card && card.id != null && (!lg || ((lg._smUseCardCount || 0) === beforeUseCnt))) {
+                    // Covers !this.logic early exit (battle_stage.js:5956) and Run Dice popup deferral (L5966)
+                    releaseUnlaunchedCard(this.deck_ui, card.id);
+                }
+                return res;
+            };
+        }
+
+        // Never suppress terminal SLIDE_OUT_UI during fatal attack or battle end
+        // (onUseFatalAttack broadcasts SLIDE_OUT_UI before setting this.fatal_end=true, and battle_stage.js:4877 strips params.fatal!)
+        var origOnUseFatalAttack = mustFn('onUseFatalAttack');
+        if (origOnUseFatalAttack) {
+            proto.onUseFatalAttack = async function () {
+                state.refs.BattleStageInst = this;
+                this._smTerminalSlideOutDepth = (this._smTerminalSlideOutDepth || 0) + 1;
+                try {
+                    return await origOnUseFatalAttack.apply(this, arguments);
+                } finally {
+                    this._smTerminalSlideOutDepth = Math.max(0, (this._smTerminalSlideOutDepth || 1) - 1);
+                }
+            };
+        }
+
+        var origOnBattleEnd = mustFn('onBattleEnd');
+        if (origOnBattleEnd) {
+            proto.onBattleEnd = async function () {
+                state.refs.BattleStageInst = this;
+                this._smTerminalSlideOutDepth = (this._smTerminalSlideOutDepth || 0) + 1;
+                try {
+                    return await origOnBattleEnd.apply(this, arguments);
+                } finally {
+                    this._smTerminalSlideOutDepth = Math.max(0, (this._smTerminalSlideOutDepth || 1) - 1);
                 }
             };
         }
@@ -2232,15 +2289,32 @@
             proto._smOrigSlideIn = origSlideIn;
             proto.slideIn = async function (arg0) {
                 state.refs.BattleStageInst = this;
-                if (!shouldSkipAnimMode1() || this.fatal_slide_out || this.block_slide_in ||
-                    this.terminated || this.fatal_end) {
+                var paired = !!this.__smSlideOutSuppressed;
+                var handVis = isHandCardLayerVisible();
+
+                if (this.fatal_slide_out || this.block_slide_in || this.terminated || this.fatal_end) {
+                    this.__smSlideOutSuppressed = false;
+                    return origSlideIn.apply(this, arguments);
+                }
+
+                // Handle mid-skill Mode 1 toggle OFF cleanly: if slideOut was suppressed earlier,
+                // complete the paired slideIn post-process instead of letting origSlideIn no-op on IDLE.
+                if (!shouldSkipAnimMode1()) {
+                    if (paired) {
+                        if (arg0 && arg0.only_damage_ui) {
+                            return;
+                        }
+                        this.__smSlideOutSuppressed = false;
+                        if (handVis && (this.ui_state === STAGE_UI_IDLE || this.ui_state === STAGE_UI_NONE || this.ui_state === STAGE_UI_SLIDE_IN)) {
+                            runMode1SlideInPostProcess(this, arg0);
+                            return;
+                        }
+                    }
                     this.__smSlideOutSuppressed = false;
                     return origSlideIn.apply(this, arguments);
                 }
 
                 var inSkill = (state.mode1SkillSkipDepth > 0);
-                var paired = !!this.__smSlideOutSuppressed;
-                var handVis = isHandCardLayerVisible();
 
                 // 1. Never allow { only_damage_ui: true } (battle_stage.js:16341) to trap ui_state in ONLY_TOTAL_DAMAGE(4)
                 //    (which sets deck_ui.setBlockFlag(true) and returns without slideInPostProcess).
@@ -2334,41 +2408,51 @@
 
         var origCollapseRecoveryCard = mustFn('playCollapseRecoveryCardAction');
         if (origCollapseRecoveryCard) {
-            proto.playCollapseRecoveryCardAction = async function (owner) {
+            proto.playCollapseRecoveryCardAction = async function (owner, card) {
                 state.refs.BattleStageInst = this;
-                var wasMode1 = shouldSkipAnimMode1();
-                if (wasMode1) state.mode1SkillSkipDepth++;
-                try {
-                    return await origCollapseRecoveryCard.apply(this, arguments);
-                } finally {
+                if (shouldSkipAnimMode1()) {
+                    // Paired Mode 1 skip at action boundary (battle_stage.js:16631-16657):
+                    // emit STOP_NOTICE for STRESS_PENALTY_NOTICE and clean up without creating unparented CommonCardUI.
+                    try {
+                        var nm = state.refs.IngameNoticeEventMod;
+                        var em = state.refs.EventManagerMod;
+                        if (nm && nm.IngameNoticeUIEventManager && nm.INGAME_NOTICE_UI_EVENT_TYPE && nm.IngameNoticeEvent) {
+                            var cat = (em && em.EVENT_CATEGORY && em.EVENT_CATEGORY.INGAME_UI_EVENT) || 'INGAME_NOTICE_EVENT';
+                            nm.IngameNoticeUIEventManager.emit(
+                                nm.INGAME_NOTICE_UI_EVENT_TYPE.STOP_NOTICE,
+                                new nm.IngameNoticeEvent(cat, { notice_type: nm.INGAME_NOTICE_UI_EVENT_TYPE.STRESS_PENALTY_NOTICE })
+                            );
+                        }
+                    } catch (_) {}
                     if (owner && owner.aninode) {
                         owner.aninode.ignore_timescale_flag = false;
                     }
-                    if (wasMode1 && state.mode1SkillSkipDepth > 0) {
-                        state.mode1SkillSkipDepth--;
+                    if (this.stage_ui && typeof this.stage_ui.removeCollapsePenaltyCard === 'function') {
+                        try { this.stage_ui.removeCollapsePenaltyCard(); } catch (_) {}
                     }
-                    if (state.speed > 1.0) applyTimeScaleNow();
+                    return [];
                 }
+                return origCollapseRecoveryCard.apply(this, arguments);
             };
         }
 
         var origCollapsePenaltyCard = mustFn('playCollapsePenaltyCardAction');
         if (origCollapsePenaltyCard) {
-            proto.playCollapsePenaltyCardAction = async function (owner) {
+            proto.playCollapsePenaltyCardAction = async function (owner, card) {
                 state.refs.BattleStageInst = this;
-                var wasMode1 = shouldSkipAnimMode1();
-                if (wasMode1) state.mode1SkillSkipDepth++;
-                try {
-                    return await origCollapsePenaltyCard.apply(this, arguments);
-                } finally {
+                if (shouldSkipAnimMode1()) {
+                    // Paired Mode 1 skip at action boundary (battle_stage.js:16659-16683):
+                    // skips BOTH playPenaltyCardEffect and playPenaltyDissolve together so unparented v2.root
+                    // is never autoreleased across timeSleep(733) before playPenaltyDissolve dereferences it!
                     if (owner && owner.aninode) {
                         owner.aninode.ignore_timescale_flag = false;
                     }
-                    if (wasMode1 && state.mode1SkillSkipDepth > 0) {
-                        state.mode1SkillSkipDepth--;
+                    if (this.stage_ui && typeof this.stage_ui.removeCollapsePenaltyCard === 'function') {
+                        try { this.stage_ui.removeCollapsePenaltyCard(); } catch (_) {}
                     }
-                    if (state.speed > 1.0) applyTimeScaleNow();
+                    return [];
                 }
+                return origCollapsePenaltyCard.apply(this, arguments);
             };
         }
 
@@ -2428,12 +2512,19 @@
             };
         }
 
-        // Mode 1 ONLY: Skip close-combat run-up
+        // Mode 1 ONLY: Skip close-combat run-up while still returning units stranded in CLOSE_COMBAT / AREA_ATTACK
         var origReadyClose = mustFn('readyCloseCombat');
         if (origReadyClose) {
-            proto.readyCloseCombat = async function () {
+            proto.readyCloseCombat = async function (owner) {
                 state.refs.BattleStageInst = this;
-                if (shouldSkipAnimMode1()) return;
+                if (shouldSkipAnimMode1()) {
+                    if (owner && this.map &&
+                        (owner.combat_style === COMBAT_STYLE_CLOSE_COMBAT || owner.combat_style === COMBAT_STYLE_AREA_ATTACK) &&
+                        typeof owner.procEndCloseCombat === 'function') {
+                        try { await owner.procEndCloseCombat(this.map); } catch (_) {}
+                    }
+                    return;
+                }
                 return origReadyClose.apply(this, arguments);
             };
         }
@@ -2468,22 +2559,14 @@
             };
         }
 
-        // Mode 1 ONLY: Skip close-combat walk-back & 65ms sleep, directly run doEndMotion
+        // Mode 1 ONLY: Delegate onFinishUseSkill under mode1SkillSkipDepth (compresses timeSleep(65) > 55 -> 1ms
+        // while preserving upstream checkCloseCombat, RANGE_COMBAT exclusion, track_skill_completion & doEndMotion)
         var origFinishSkill = mustFn('onFinishUseSkill');
         if (origFinishSkill) {
-            proto.onFinishUseSkill = async function (arg0) {
+            proto.onFinishUseSkill = function () {
                 state.refs.BattleStageInst = this;
-                if (shouldSkipAnimMode1() && arg0) {
-                    if (!this.map) return;
-                    if (arg0.owner && arg0.owner.combat_style === 1 /* CombatStyle.CLOSE_COMBAT */ &&
-                        typeof arg0.owner.procEndCloseCombat === 'function') {
-                        try { arg0.owner.procEndCloseCombat(this.map); } catch (_) {}
-                    }
-                    this.doEndMotion(arg0);
-                    if (typeof this.checkBattleEndDirection === 'function') {
-                        this.checkBattleEndDirection();
-                    }
-                    return;
+                if (shouldSkipAnimMode1()) {
+                    return runWithDepth('mode1SkillSkipDepth', origFinishSkill, this, arguments);
                 }
                 return origFinishSkill.apply(this, arguments);
             };
@@ -2513,8 +2596,17 @@
                     }
                 }
                 if (arg0) {
-                    if (arg0.root && isValidObj(arg0.root) && typeof arg0.root.setVisible === 'function') {
-                        try { arg0.root.setVisible(false); } catch (_) {}
+                    if (arg0.root && isValidObj(arg0.root)) {
+                        if (typeof arg0.root.setVisible === 'function') {
+                            try { arg0.root.setVisible(false); } catch (_) {}
+                        }
+                        // Ensure arg0.root is parented if called outside playCollapsePenaltyCardAction
+                        // so Cocos autorelease cannot free it before removeCollapsePenaltyCard().
+                        var host = this.n_collapse_card || this.root;
+                        if (host && isValidObj(host) && typeof host.addChild === 'function' &&
+                            (typeof arg0.root.getParent !== 'function' || !arg0.root.getParent())) {
+                            try { host.addChild(arg0.root); } catch (_) {}
+                        }
                     }
                     this.collapse_card = arg0;
                 }
@@ -2626,34 +2718,10 @@
         var origEnterAnim = mustFn('enterWithAnimation');
         if (origEnterAnim) {
             proto.enterWithAnimation = function () {
-                var skipNow = shouldSkipAnimMode1();
-                var suppressRid = null;
-                if (!skipNow && state.speed > 1.0) {
-                    try {
-                        var sched = this.spine_body && typeof this.spine_body.getScheduler === 'function'
-                            ? this.spine_body.getScheduler()
-                            : null;
-                        suppressRid = getSchedRefId(sched);
-                    } catch (_) {}
+                if (shouldSkipAnimMode1()) {
+                    return runWithDepth('enemyEnterSkipDepth', origEnterAnim, this, [0, 0.01]);
                 }
-                if (suppressRid != null) {
-                    state.enemyEnterSuppressSchedIds[suppressRid] = (state.enemyEnterSuppressSchedIds[suppressRid] || 0) + 1;
-                }
-                var p;
-                try {
-                    if (skipNow) {
-                        p = runWithDepth('enemyEnterSkipDepth', origEnterAnim, this, [0, 0.01]);
-                    } else {
-                        p = origEnterAnim.apply(this, arguments);
-                    }
-                } finally {
-                    if (suppressRid != null) {
-                        var rem = (state.enemyEnterSuppressSchedIds[suppressRid] || 0) - 1;
-                        if (rem > 0) state.enemyEnterSuppressSchedIds[suppressRid] = rem;
-                        else delete state.enemyEnterSuppressSchedIds[suppressRid];
-                    }
-                }
-                return p;
+                return origEnterAnim.apply(this, arguments);
             };
         }
 
@@ -2677,6 +2745,66 @@
         }
         state.refs.EntityManager = em;
         state.hooks.entityManager = true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Authoritative Synchronous Card Dispatch Barrier
+    // Replaces pre-await snapshot heuristics in tryUseCard with exact in-flight
+    // tracking across BattleCardDeckUI, BattleStage, and BattleLogic.useCard.
+    // -------------------------------------------------------------------------
+    function getLastInFlightCardId(deckUi) {
+        if (!deckUi || !deckUi._smInFlightCardIds || deckUi._smInFlightCardIds.size === 0) return null;
+        var last = null;
+        deckUi._smInFlightCardIds.forEach(function (id) { last = id; });
+        return last;
+    }
+
+    function markCardInFlight(deckUi, cardId) {
+        if (!deckUi || cardId == null) return;
+        if (!deckUi._smInFlightCardIds) deckUi._smInFlightCardIds = new Set();
+        deckUi._smInFlightCardIds.delete(cardId);
+        deckUi._smInFlightCardIds.add(cardId);
+    }
+
+    function clearCardInFlight(deckUi, cardId) {
+        if (!deckUi || cardId == null || !deckUi._smInFlightCardIds) return;
+        deckUi._smInFlightCardIds.delete(cardId);
+    }
+
+    function releaseUnlaunchedCard(deckUi, cardId) {
+        if (!deckUi || cardId == null) return;
+        clearCardInFlight(deckUi, cardId);
+        var activeId = getLastInFlightCardId(deckUi);
+        if (activeId != null && activeId !== cardId) {
+            if (deckUi.before_use_card_id === cardId) {
+                deckUi.before_use_card_id = activeId;
+            }
+            return;
+        }
+        var existing = (deckUi._response_card_map && typeof deckUi._response_card_map.get === 'function')
+            ? deckUi._response_card_map.get(cardId)
+            : undefined;
+        if (deckUi.before_use_card_id === cardId) {
+            if (!existing) {
+                if (typeof deckUi.updateLastCardResponse === 'function') {
+                    deckUi.updateLastCardResponse(cardId, true);
+                } else {
+                    deckUi._lastResponse = true;
+                    if (deckUi._response_card_map && typeof deckUi._response_card_map.set === 'function') {
+                        deckUi._response_card_map.set(cardId, true);
+                    }
+                }
+            }
+        } else if (deckUi._lastResponse === false && (!deckUi._smInFlightCardIds || deckUi._smInFlightCardIds.size === 0)) {
+            if (typeof deckUi.updateLastCardResponse === 'function') {
+                deckUi.updateLastCardResponse(cardId, true);
+            } else {
+                deckUi._lastResponse = true;
+                if (deckUi._response_card_map && typeof deckUi._response_card_map.set === 'function') {
+                    deckUi._response_card_map.set(cardId, true);
+                }
+            }
+        }
     }
 
     function hookBattleDeckUIModule(mod) {
@@ -2746,55 +2874,44 @@
             ok = false;
         }
 
-        // Guard against vanilla 100s waitLastCardResponse deadlock (battle_deck_ui.js:7419-7552):
-        // After a queued card writes `this.before_use_card_id = card.id` (L7425 / L7458), 6 early-return
-        // guards (L7439, L7444, L7453, L7472, L7489, L7495-7507) return false WITHOUT calling
-        // updateLastCardResponse(card.id, true) (unlike the CardUIState.USE guards at L7429 / L7463),
-        // stranding any subsequent queued card in waitLastCardResponse(100000) for 100s wall-clock.
+        // Authoritative in-flight card sync on updateLastCardResponse (battle_deck_ui.js:7514):
+        // keeps before_use_card_id aligned on dispatch (arg1 === false) and clears on response (arg1 === true).
+        var origUpdateLastCardResp = proto.updateLastCardResponse;
+        if (typeof origUpdateLastCardResp === 'function') {
+            proto.updateLastCardResponse = function (cardId, responded) {
+                var res = origUpdateLastCardResp.apply(this, arguments);
+                if (cardId != null) {
+                    if (responded === false) {
+                        markCardInFlight(this, cardId);
+                        this.before_use_card_id = cardId;
+                    } else if (responded) {
+                        clearCardInFlight(this, cardId);
+                    }
+                }
+                return res;
+            };
+        } else {
+            recordHookMissing('BattleCardDeckUI', 'updateLastCardResponse');
+            ok = false;
+        }
+
+        // Guard against vanilla 100s waitLastCardResponse deadlock (battle_deck_ui.js:7419-7552)
+        // using authoritative _smInFlightCardIds (no stale pre-await snapshots across card_respones_queue!).
         var origTryUseCard = proto.tryUseCard;
         if (typeof origTryUseCard === 'function') {
             proto.tryUseCard = async function () {
                 var useCard = this.selected_card;
                 var card = useCard && useCard.card_ui && useCard.card_ui.card;
                 var cardId = (card && card.id != null) ? card.id : null;
-                var prevBeforeId = this.before_use_card_id;
-                var prevLastResponse = this._lastResponse;
                 var dispatched = false;
                 try {
                     var res = await origTryUseCard.apply(this, arguments);
                     dispatched = (res === true);
                     return res;
                 } finally {
-                    if (!dispatched && cardId != null && this.before_use_card_id === cardId &&
+                    if (!dispatched && cardId != null &&
                         (!useCard || typeof useCard.getState !== 'function' || useCard.getState() !== CARD_UI_STATE_USE)) {
-                        if (prevLastResponse === false && prevBeforeId != null && prevBeforeId !== cardId) {
-                            // Counterexample 2: this non-dispatched call clobbered another in-flight Card A's
-                            // before_use_card_id; restore Card A's ID and do NOT mark cardId responded.
-                            this.before_use_card_id = prevBeforeId;
-                        } else {
-                            // Counterexamples 1 & 3: own early return or recycled card.id with stale false entry.
-                            var existing = (this._response_card_map && typeof this._response_card_map.get === 'function')
-                                ? this._response_card_map.get(cardId)
-                                : undefined;
-                            if (!existing) {
-                                if (this._lastResponse === true) {
-                                    if (typeof this.updateLastCardResponse === 'function') {
-                                        this.updateLastCardResponse(cardId, true);
-                                    } else if (this._response_card_map && typeof this._response_card_map.set === 'function') {
-                                        this._response_card_map.set(cardId, true);
-                                    }
-                                } else if (prevBeforeId === cardId || prevBeforeId == null) {
-                                    if (typeof this.updateLastCardResponse === 'function') {
-                                        this.updateLastCardResponse(cardId, true);
-                                    } else {
-                                        this._lastResponse = true;
-                                        if (this._response_card_map && typeof this._response_card_map.set === 'function') {
-                                            this._response_card_map.set(cardId, true);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        releaseUnlaunchedCard(this, cardId);
                     }
                 }
             };
@@ -2804,6 +2921,111 @@
         }
 
         if (ok) state.hooks.battleDeckUI = true;
+    }
+
+    function hookBattleLogicModule(mod) {
+        if (!mod || state.hooks.battleLogic) return;
+        var BattleLogic = mod.BattleLogic;
+        if (!BattleLogic || !BattleLogic.prototype) {
+            recordHookMissing('BattleLogic', 'prototype');
+            return;
+        }
+        var proto = BattleLogic.prototype;
+        var ok = true;
+
+        // 1) Synchronously mark card in-flight on BattleLogic.useCard entry (closes the async window
+        //    at battle_logic.js:3896-3947 before updateLastCardResponse(id, false)) and guarantee
+        //    release in finally on execution_error_locked early return (L3893) or thrown requestCardUse (L4008).
+        var origUseCard = proto.useCard;
+        if (typeof origUseCard === 'function') {
+            proto.useCard = async function (card) {
+                this._smUseCardCount = (this._smUseCardCount || 0) + 1;
+                var deckUi = this.stage && this.stage.deck_ui;
+                var cardId = (card && card.id != null) ? card.id : null;
+                if (deckUi && cardId != null) {
+                    markCardInFlight(deckUi, cardId);
+                }
+                try {
+                    return await origUseCard.apply(this, arguments);
+                } finally {
+                    if (deckUi && cardId != null && deckUi._smInFlightCardIds && deckUi._smInFlightCardIds.has(cardId)) {
+                        releaseUnlaunchedCard(deckUi, cardId);
+                    }
+                }
+            };
+        } else {
+            recordHookMissing('BattleLogic', 'useCard');
+            ok = false;
+        }
+
+        // 2) Track battle state advancement to distinguish normal useCardAuto handoff to MainPhaseAutoAvailable
+        //    from early-return/throw exits that leak this.autoLock = true (battle_logic.js:4125-4649).
+        if (typeof proto.applyServerData === 'function') {
+            var origApplyServerData = proto.applyServerData;
+            proto.applyServerData = function () {
+                this._smApplyServerDataSeq = (this._smApplyServerDataSeq || 0) + 1;
+                return origApplyServerData.apply(this, arguments);
+            };
+        }
+        if (typeof proto.turnOverWithoutButton === 'function') {
+            var origTurnOverNoBtn = proto.turnOverWithoutButton;
+            proto.turnOverWithoutButton = function () {
+                this._smApplyServerDataSeq = (this._smApplyServerDataSeq || 0) + 1;
+                return origTurnOverNoBtn.apply(this, arguments);
+            };
+        }
+
+        var origUseCardAuto = proto.useCardAuto;
+        if (typeof origUseCardAuto === 'function') {
+            proto.useCardAuto = async function () {
+                if (this.autoLock) {
+                    return origUseCardAuto.apply(this, arguments);
+                }
+                var myGen = this._auto_generation;
+                var seqBefore = this._smApplyServerDataSeq || 0;
+                var threw = false;
+                try {
+                    return await origUseCardAuto.apply(this, arguments);
+                } catch (err) {
+                    threw = true;
+                    throw err;
+                } finally {
+                    var didAdvance = (this._smApplyServerDataSeq || 0) !== seqBefore;
+                    if ((threw || !didAdvance) && this.autoLock && this._auto_generation === myGen) {
+                        this.autoLock = false;
+                    }
+                }
+            };
+        } else {
+            recordHookMissing('BattleLogic', 'useCardAuto');
+            ok = false;
+        }
+
+        // 3) Preserve wall-clock 100ms cadence for 10s waitForPendingActionDisplays & 3s MainPhaseAutoAvailable watchdogs
+        var origWaitPending = proto.waitForPendingActionDisplays;
+        if (typeof origWaitPending === 'function') {
+            proto.waitForPendingActionDisplays = function () {
+                return runWithDepth('wallClockWatchdogDepth', origWaitPending, this, arguments);
+            };
+        } else {
+            recordHookMissing('BattleLogic', 'waitForPendingActionDisplays');
+            ok = false;
+        }
+
+        var origProcCurrState = proto.procCurrState;
+        if (typeof origProcCurrState === 'function') {
+            proto.procCurrState = function () {
+                if (this.curr_logic_state === LOGIC_STATE_MAIN_PHASE_AUTO_AVAILABLE) {
+                    return runWithDepth('mainPhaseAutoWatchdogDepth', origProcCurrState, this, arguments);
+                }
+                return origProcCurrState.apply(this, arguments);
+            };
+        } else {
+            recordHookMissing('BattleLogic', 'procCurrState');
+            ok = false;
+        }
+
+        if (ok) state.hooks.battleLogic = true;
     }
 
     // Helper: Is a command name safe to strip body swing in Mode 1?
@@ -2851,18 +3073,23 @@
         var pp = sc.post_process_pool[poolKey];
         if (!pp) return;
         try {
-            var rootNode = null;
-            var gop = state.refs.GameObjectProvider || G.GameObjectProvider;
-            if (gop && typeof gop.getObject === 'function') {
-                rootNode = gop.getObject('ROOT_NODE');
+            var targetNode = null;
+            if (cmd === 'fatal_glitch') {
+                // fatal_glitch attaches to SceneManager.getFatalScreen(), NOT ROOT_NODE (aninode_component_shader.js:748)
+                if (G.SceneManager && typeof G.SceneManager.getFatalScreen === 'function') {
+                    targetNode = G.SceneManager.getFatalScreen();
+                }
+            } else {
+                var gop = state.refs.GameObjectProvider || G.GameObjectProvider;
+                if (gop && typeof gop.getObject === 'function') {
+                    targetNode = gop.getObject('ROOT_NODE');
+                }
+                if (!targetNode && state.refs.BattleStageInst) {
+                    targetNode = state.refs.BattleStageInst.root_node;
+                }
             }
-            if (!rootNode && state.refs.BattleStageInst) {
-                rootNode = state.refs.BattleStageInst.root_node;
-            }
-            if (rootNode && isValidObj(rootNode) && typeof rootNode.removePostProcess === 'function') {
-                rootNode.removePostProcess(pp);
-            } else if (typeof sc.removePostProcess === 'function') {
-                sc.removePostProcess(pp, poolKey);
+            if (targetNode && isValidObj(targetNode) && typeof targetNode.removePostProcess === 'function') {
+                targetNode.removePostProcess(pp);
             } else if (typeof pp.setActive === 'function') {
                 pp.setActive(false);
             }
@@ -2929,7 +3156,7 @@
 
                 // Mode 1: Fast-complete async Cutin / SecondIllust / WebP / MP4 playback WITHOUT dropping
                 // parent tokens from pending_token (preserving from_guid ON_COMPLETED / ON_START chains!)
-                var fastAsyncMethods = ['playSecondIllust', 'playWebp', 'playMP4'];
+                var fastAsyncMethods = ['playSecondIllust', 'playWebp'];
                 for (var i = 0; i < fastAsyncMethods.length; i++) {
                     (function (mName) {
                         var origFn = mustUFn(mName);
@@ -2941,17 +3168,60 @@
                     })(fastAsyncMethods[i]);
                 }
 
+                // Preserve MovieTransition curtain handoff in Mode 1 when active (aninode_component_united.js:2331-2361)
+                var origPlayMP4 = mustUFn('playMP4');
+                if (origPlayMP4) {
+                    uProto.playMP4 = async function (token) {
+                        if (shouldSkipAnimMode1()) {
+                            try {
+                                if (token && typeof this.shouldHandoffMovieCurtain === 'function' &&
+                                    this.shouldHandoffMovieCurtain(token)) {
+                                    var mtCls = state.refs.MovieTransition || G.MovieTransition;
+                                    var gop = state.refs.GameObjectProvider || G.GameObjectProvider;
+                                    var rootNode = (gop && typeof gop.getObject === 'function') ? gop.getObject('ROOT_NODE') : null;
+                                    var mt = (mtCls && rootNode && typeof mtCls.get === 'function') ? mtCls.get(rootNode) : null;
+                                    if (mt && typeof mtCls.finishMovie === 'function') {
+                                        await mtCls.finishMovie(mt);
+                                    }
+                                }
+                            } catch (_) {}
+                            return;
+                        }
+                        return origPlayMP4.apply(this, arguments);
+                    };
+                }
+
                 var origPlayCutin = mustUFn('playCutin');
                 if (origPlayCutin) {
                     uProto.playCutin = async function () {
                         // Early-return before ON_PLAY_CUTIN_BY_COMMAND (same safe exit point as vanilla line 1959)
                         if (shouldSkipAnimMode1()) return;
-                        state.curtainCutinScaleDepth++;
-                        try {
-                            return await origPlayCutin.apply(this, arguments);
-                        } finally {
-                            if (state.curtainCutinScaleDepth > 0) state.curtainCutinScaleDepth--;
+                        return origPlayCutin.apply(this, arguments);
+                    };
+                }
+
+                // Scope cutin wall-clock scaling STRICTLY to INGAME_CUTIN_MODE.CURTAIN (0),
+                // leaving TRANSPARENT (1) single-scaled via playWebpWithoutBoost's scaled timeSleep (L2064)
+                // and releasing Effect.playCutin's LOCK_CUTIN 1:1 on CURTAIN exit.
+                var origPlayCutinPres = mustUFn('playCutinPresentation');
+                if (origPlayCutinPres) {
+                    uProto.playCutinPresentation = async function (resId, mode) {
+                        if (shouldSkipAnimMode1()) return;
+                        if (mode === INGAME_CUTIN_MODE_CURTAIN && getEffectiveSpeed() > 1.0) {
+                            var resolveLock = null;
+                            var lockPromise = new Promise(function (r) { resolveLock = r; });
+                            var prevDeferred = _activeCurtainLockDeferred;
+                            _activeCurtainLockDeferred = { promise: lockPromise, resolve: resolveLock };
+                            _curtainCutinModeDepth++;
+                            try {
+                                return await origPlayCutinPres.apply(this, arguments);
+                            } finally {
+                                if (_curtainCutinModeDepth > 0) _curtainCutinModeDepth--;
+                                _activeCurtainLockDeferred = prevDeferred;
+                                if (resolveLock) resolveLock();
+                            }
                         }
+                        return origPlayCutinPres.apply(this, arguments);
                     };
                 }
 
@@ -3088,11 +3358,17 @@
                     uProto.addHitExData = function (cmdName, hitExObj, lastIdx, currIdx, subEvent, reaction) {
                         var tok = origAddHitEx.apply(this, arguments);
                         if (shouldSkipAnimMode1() && tok) {
-                            tok.delay = (typeof currIdx === 'number' ? currIdx : 0) * 16;
+                            var idx = (typeof currIdx === 'number' ? currIdx : 0);
+                            if (idx === 0 && !(this._smLastHitDelay > 0)) this._smLastHitDelay = 0;
+                            tok.delay = idx * 16;
                             tok.motion_delay = 0;
                             if (typeof tok.interval === 'number' && tok.interval > 16) {
                                 tok.interval = 16;
                             }
+                            var subCount = (Array.isArray(tok.subjects) && tok.subjects.length > 1) ? tok.subjects.length : 1;
+                            var intervalMs = (typeof tok.interval === 'number' && tok.interval > 0) ? tok.interval : 0;
+                            var span = tok.delay + (subCount - 1) * intervalMs;
+                            this._smLastHitDelay = Math.max(this._smLastHitDelay || 0, span);
                         }
                         return tok;
                     };
@@ -3157,8 +3433,9 @@
                     };
                 }
 
-                // Mode 1: Proportionally compress token delays WITHOUT flattening paired tokens onto 0ms
-                // or stripping wait_until_end from ExclusiveTokens!
+                // Mode 1: Compress awake/start & event/damage delays on enqueue; non-hit structural tokens
+                // (setting, standby_on/action/off, bg_ani, dim, change_model, etc.) keep raw delays until
+                // AnimationNode.sortTokens() applies strictly monotonic rank-based compression without 32ms saturation!
                 var origAddToken = mustUFn('addToken');
                 if (origAddToken) {
                     uProto.addToken = function (tok) {
@@ -3170,9 +3447,8 @@
                                 tok.delay = tok.from_guid
                                     ? Math.min(tok.delay, 8)
                                     : Math.min(16, Math.floor(tok.delay / 80));
-                            } else if (cmd !== 'hit' && cmd !== 'hit_ex' && cmd !== 'exit') {
-                                // Monotonic compression preserves chronological order (e.g. STANDBY_ON < STANDBY_OFF, BG_ANI < RESET)
-                                tok.delay = Math.min(32, 1 + Math.floor(tok.delay / 100));
+                            } else if (tok.from_guid && cmd !== 'hit' && cmd !== 'hit_ex' && cmd !== 'exit') {
+                                tok.delay = Math.min(tok.delay, 16);
                             }
                         }
                         return origAddToken.apply(this, arguments);
@@ -3189,6 +3465,45 @@
                 recordHookMissing('AnimationNode', 'waitForCommand');
             } else {
                 var aProto = AnimationNode.prototype;
+                var SKIP_SORT_RANK_CMDS = {
+                    awake: true, start: true, hit: true, hit_ex: true, exit: true,
+                    effect: true, effect_event: true, ani: true, event: true, damage: true,
+                };
+                if (typeof aProto.sortTokens === 'function') {
+                    var origSortTokens = aProto.sortTokens;
+                    aProto.sortTokens = function () {
+                        var res = origSortTokens.apply(this, arguments);
+                        if (shouldSkipAnimMode1() && this.united_component && Array.isArray(this.united_component.pending_token)) {
+                            var pending = this.united_component.pending_token;
+                            var delaySet = {};
+                            var uniqueDelays = [];
+                            for (var i = 0; i < pending.length; i++) {
+                                var tok = pending[i];
+                                if (!tok || tok.from_guid || SKIP_SORT_RANK_CMDS[tok.cmd]) continue;
+                                if (typeof tok.delay === 'number' && tok.delay > 0 && !delaySet[tok.delay]) {
+                                    delaySet[tok.delay] = true;
+                                    uniqueDelays.push(tok.delay);
+                                }
+                            }
+                            if (uniqueDelays.length > 0) {
+                                uniqueDelays.sort(function (a, b) { return a - b; });
+                                var rankMap = {};
+                                for (var r = 0; r < uniqueDelays.length; r++) {
+                                    rankMap[uniqueDelays[r]] = (r + 1) * 16;
+                                }
+                                for (var j = 0; j < pending.length; j++) {
+                                    var t2 = pending[j];
+                                    if (!t2 || t2.from_guid || SKIP_SORT_RANK_CMDS[t2.cmd]) continue;
+                                    if (typeof t2.delay === 'number' && t2.delay > 0 && rankMap[t2.delay] !== undefined) {
+                                        t2.delay = rankMap[t2.delay];
+                                    }
+                                }
+                            }
+                        }
+                        return res;
+                    };
+                }
+
                 var origWaitCmd = aProto.waitForCommand;
                 aProto.waitForCommand = async function (preset, args) {
                     var elapsed = await origWaitCmd.apply(this, arguments);
@@ -3202,7 +3517,10 @@
                                 var t = pending[i];
                                 if (!t || t.force_end || t.node_state >= PRESET_STATE_END) continue;
                                 var c = t.cmd;
-                                if (c === 'hit' || c === 'hit_ex' || c === 'damage' || c === 'event' || c === 'setting' || c === 'exit') {
+                                if (c === 'hit' || c === 'hit_ex' || c === 'damage' || c === 'event' ||
+                                    c === 'setting' || c === 'exit' || c === 'change_model' || c === 'preset' ||
+                                    c === 'standby_on' || c === 'standby_action' || c === 'standby_off' ||
+                                    c === 'death' || (c === 'bg_ani' && t.type === 'RESET')) {
                                     hasCritical = true;
                                     break;
                                 }
@@ -3214,11 +3532,24 @@
                                 break;
                             }
                         }
+                        if (preset && typeof this.getCommandTotalDuration === 'function') {
+                            try {
+                                var totalDur = this.getCommandTotalDuration(preset);
+                                if (typeof totalDur === 'number' && totalDur > elapsed) {
+                                    return totalDur;
+                                }
+                            } catch (_) {}
+                        }
                         return elapsed;
                     }
-                    // Fix vanilla wall-clock vs game-time mismatch when speed > 1.0 (animation_node.js:1269, 2778)
+                    // Fix vanilla wall-clock vs game-time mismatch when speed > 1.0 (animation_node.js:1444-1453):
+                    // prefer integrated scaled game-time united_component.total_wait_time * 1000.
                     var eff = getEffectiveSpeed();
                     if (eff > 1.0 && typeof elapsed === 'number' && elapsed > 0) {
+                        var uWait = this.united_component && this.united_component.total_wait_time;
+                        if (typeof uWait === 'number' && uWait > 0) {
+                            return Math.round(uWait * 1000);
+                        }
                         return Math.round(elapsed * eff);
                     }
                     return elapsed;
@@ -3324,6 +3655,19 @@
         if (ok) state.hooks.shaderComponent = true;
     }
 
+    function hookPopupGuardModules(popupBaseMod, cardSelectBaseMod) {
+        if (state.hooks.popupGuard) return;
+        var ps = (popupBaseMod && popupBaseMod.PopupStore) || G.PopupStore;
+        var base = (cardSelectBaseMod && cardSelectBaseMod.GameCardSelectUIBase) || G.GameCardSelectUIBase;
+        if (ps) state.refs.PopupStore = ps;
+        else recordHookMissing('PopupBase', 'PopupStore');
+        if (base) state.refs.GameCardSelectUIBase = base;
+        else recordHookMissing('GameCardSelectUIBase', 'GameCardSelectUIBase');
+        if (ps && base) {
+            state.hooks.popupGuard = true;
+        }
+    }
+
     function hookGameCardSelectUIModule(mod) {
         if (!mod || state.hooks.gameCardSelectUI) return;
         var GameCardSelectUI = mod.GameCardSelectUI;
@@ -3333,16 +3677,32 @@
         }
         var origCreateNonbattleUI = GameCardSelectUI.createNonbattleUI;
         GameCardSelectUI.createNonbattleUI = function (arg0) {
-            // Vanilla game_card_select_ui.js:280 clears transition_type = [] for R_SPARK (0)
-            // but omits R_SPARK_AGAIN (2), causing Popup.ShowOverlayWithParam to inject FadeIn_1
-            // (90ms sleep + 150ms fade). In Cocos2d-x, ejectFromParent() -> non-cascading
-            // SkeletonBoneNode_v3 preserves stale low _displayedOpacity when cards mount mid-fade
-            // (leaving ghost/invisible cards after popup_body finishes fading in).
-            if (arg0 && arg0.ui_type === CARD_SELECT_UI_R_SPARK_AGAIN && arg0.transition_type == null) {
+            // Strip FadeIn_1 transition on R_SPARK (0) & R_SPARK_AGAIN (2) card select popups
+            // so non-cascading SkeletonBoneNode_v3 cards never freeze at low _displayedOpacity.
+            if (arg0 && (arg0.ui_type === CARD_SELECT_UI_R_SPARK || arg0.ui_type === CARD_SELECT_UI_R_SPARK_AGAIN) &&
+                arg0.transition_type == null) {
                 arg0.transition_type = [];
             }
             return origCreateNonbattleUI.apply(this, arguments);
         };
+        if (GameCardSelectUI.prototype && typeof GameCardSelectUI.prototype.load === 'function' &&
+            !GameCardSelectUI.prototype.load.__smHooked) {
+            var origLoad = GameCardSelectUI.prototype.load;
+            var wrappedLoad = function () {
+                var t = (this.args && this.args.ui_type != null)
+                    ? this.args.ui_type
+                    : (this.param && this.param.ui_type);
+                if (t === CARD_SELECT_UI_R_SPARK || t === CARD_SELECT_UI_R_SPARK_AGAIN) {
+                    this.transition_type = [];
+                    if (this.param && typeof this.param === 'object') {
+                        this.param.transition_type = [];
+                    }
+                }
+                return origLoad.apply(this, arguments);
+            };
+            wrappedLoad.__smHooked = true;
+            GameCardSelectUI.prototype.load = wrappedLoad;
+        }
         state.hooks.gameCardSelectUI = true;
     }
 
@@ -3353,99 +3713,62 @@
             recordHookMissing('GameCardSelectUIRSpark', 'createUI');
             return;
         }
-        var origCreateUI = GameCardSelectUIRSpark.createUI;
-        var clearNextLoadTransition = false;
+        // Directly hook GameCardSelectUIRSpark.prototype.load (inherited by GameCardSelectUIMemory too!)
+        // to unconditionally strip FadeIn_1 without a fragile global boolean flag.
         if (GameCardSelectUIRSpark.prototype &&
             typeof GameCardSelectUIRSpark.prototype.load === 'function' &&
             !GameCardSelectUIRSpark.prototype.load.__smHooked) {
             var origLoad = GameCardSelectUIRSpark.prototype.load;
             var wrappedLoad = function () {
-                if (clearNextLoadTransition) {
-                    this.transition_type = [];
-                    if (this.param && typeof this.param === 'object') {
-                        this.param.transition_type = [];
-                    }
+                this.transition_type = [];
+                if (this.param && typeof this.param === 'object') {
+                    this.param.transition_type = [];
                 }
                 return origLoad.apply(this, arguments);
             };
             wrappedLoad.__smHooked = true;
             GameCardSelectUIRSpark.prototype.load = wrappedLoad;
         }
+        var origCreateUI = GameCardSelectUIRSpark.createUI;
         GameCardSelectUIRSpark.createUI = function (arg0) {
-            var shouldClear = !!(arg0 && arg0.transition_type == null);
-            if (shouldClear) {
+            if (arg0 && arg0.transition_type == null) {
                 arg0.transition_type = [];
             }
-            var prevClear = clearNextLoadTransition;
-            if (shouldClear) clearNextLoadTransition = true;
-            try {
-                return origCreateUI.apply(this, arguments);
-            } finally {
-                clearNextLoadTransition = prevClear;
-            }
+            return origCreateUI.apply(this, arguments);
         };
         state.hooks.gameCardSelectUIRSpark = true;
     }
 
-    function hookRSparkManagerModule(mod) {
-        if (!mod || state.hooks.rSparkManager) return;
-        var RSparkManager = mod.RSparkManager || G.RSparkManager;
-        if (!RSparkManager || typeof RSparkManager.createRSparkSelectPopup !== 'function') {
-            recordHookMissing('RSparkManager', 'createRSparkSelectPopup');
-            return;
-        }
-        var origCreateRSparkSelectPopup = RSparkManager.createRSparkSelectPopup;
-        RSparkManager.createRSparkSelectPopup = function (arg0) {
-            var released = false;
-            var releaseSparkGuard = function () {
-                if (released) return;
-                released = true;
-                state.sparkSelectDepth = Math.max(0, state.sparkSelectDepth - 1);
-                applyTimeScaleNow();
-            };
-            state.sparkSelectDepth++;
-            applyTimeScaleNow();
-            if (arg0 && typeof arg0 === 'object') {
-                var origCloseEvent = arg0.close_event;
-                arg0.close_event = function () {
-                    releaseSparkGuard();
-                    if (typeof origCloseEvent === 'function') {
-                        return origCloseEvent.apply(this, arguments);
-                    }
-                };
-            }
-            var res;
-            try {
-                res = origCreateRSparkSelectPopup.apply(this, arguments);
-            } catch (err) {
-                releaseSparkGuard();
-                throw err;
-            }
-            if (!res) {
-                releaseSparkGuard();
-            }
-            return res;
-        };
-        state.hooks.rSparkManager = true;
-    }
-
-    function hookMultiplayLobbyModule(mod) {
+    function hookMultiplayLobbyModule(mod, multiplayDefineMod) {
         if (!mod || state.hooks.multiplayLobby) return;
         var MultiplayLobby = mod.MultiplayLobby || G.MultiplayLobby;
         if (!MultiplayLobby || !MultiplayLobby.prototype || typeof MultiplayLobby.prototype.pollLoop !== 'function') {
             recordHookMissing('MultiplayLobby', 'pollLoop');
             return;
         }
+        var pollMs = (multiplayDefineMod && typeof multiplayDefineMod.MULTIPLAY_POLL_INTERVAL_MS === 'number' &&
+            multiplayDefineMod.MULTIPLAY_POLL_INTERVAL_MS > 0)
+            ? multiplayDefineMod.MULTIPLAY_POLL_INTERVAL_MS
+            : 3000;
         var proto = MultiplayLobby.prototype;
-        var origPollLoop = proto.pollLoop;
+        // Replace ES-imported scaled timeSleep(3000) in pollLoop (multiplay_lobby.js:288-308) with
+        // true wall-clock sleep so lobby polling stays at 1x cadence without freezing the whole lobby at 1x!
         proto.pollLoop = async function () {
-            state.multiplayLobbyDepth++;
-            applyTimeScaleNow();
-            try {
-                return await origPollLoop.apply(this, arguments);
-            } finally {
-                state.multiplayLobbyDepth = Math.max(0, state.multiplayLobbyDepth - 1);
-                applyTimeScaleNow();
+            while (!this.terminated) {
+                await sleepWallClock(pollMs);
+                if (this.terminated) return;
+                if (!this.owner || !isValidObj(this.owner.root)) {
+                    if (typeof this.leave === 'function') {
+                        this.leave();
+                    }
+                    return;
+                }
+                if (this.pending_count > 0) continue;
+                if (this.state != null && Array.isArray(MultiplayLobby.POLL_PROGRESS_STATES) &&
+                    MultiplayLobby.POLL_PROGRESS_STATES.indexOf(this.progress) < 0) {
+                    continue;
+                }
+                await this.refresh();
             }
         };
         state.hooks.multiplayLobby = true;
@@ -3702,7 +4025,7 @@
             speed: state.speed,
             mode1: state.mode1,
             mode2: state.mode2,
-            guardActive: state.guardActive,
+            guardActive: isGuardActive(),
             m1Depth: state.mode1SkillSkipDepth,
             cwDepth: state.cardWaitSkipDepth,
         };
@@ -4032,16 +4355,83 @@
     }
 
     // -------------------------------------------------------------------------
-    // 1.0.885 DeferredCardPreview / isPreview Leak Prevention & Self-Healing
-    // Guards against worktable.isPreview leaking non-zero (e.g. -2) across
-    // async CardProc.getCardPreview slices, auto-toggle reentrancy, or reload.
+    // 1.0.885 Per-uctx Reentrant FIFO Worktable Mutex & Preview Serialization
+    // Serializes all live BattleWorktable mutators (ExecutionExchange.execute,
+    // CardProc.getCardPreview, CardProc.ensureTurnEndPreview, BattleWorktable.enter)
+    // and synchronously wakes yielded DeferredCardPreview slices via abortYield()
+    // so live wt.battle is never overwritten by a stale preview snapshot.
     // -------------------------------------------------------------------------
     var previewGuardState = {
-        inGetCardPreview: 0,
-        activePromise: null,
         healedCount: 0,
         serializedCount: 0,
+        abortedYieldCount: 0,
+        skippedTurnEndCount: 0,
     };
+    var worktableMutexMap = new WeakMap();
+
+    function getWorktableMutex(uctx) {
+        if (!uctx || (typeof uctx !== 'object' && typeof uctx !== 'function')) return null;
+        var m = worktableMutexMap.get(uctx);
+        if (!m) {
+            m = {
+                owner: null, // null | 'execute' | 'preview' | 'turnEndPreview' | 'enter'
+                reentry: 0,
+                queue: [],
+                activeYieldAbort: null,
+            };
+            worktableMutexMap.set(uctx, m);
+        }
+        return m;
+    }
+
+    function canReenterWorktableMutex(m, role) {
+        if (!m || !m.owner) return false;
+        if (m.owner === 'execute') {
+            return (role === 'execute' || role === 'enter' || role === 'inlinePreview');
+        }
+        if (m.owner === 'enter' && role === 'enter') {
+            return true;
+        }
+        return false;
+    }
+
+    function acquireWorktableMutex(uctx, role) {
+        var m = getWorktableMutex(uctx);
+        if (!m) return Promise.resolve(function () {});
+
+        var makeRelease = function () {
+            var released = false;
+            return function () {
+                if (released) return;
+                released = true;
+                m.reentry = Math.max(0, m.reentry - 1);
+                if (m.reentry > 0) return;
+                if (m.queue.length > 0) {
+                    var next = m.queue.shift();
+                    m.owner = next.role;
+                    m.reentry = 1;
+                    next.resolve(makeRelease());
+                } else {
+                    m.owner = null;
+                }
+            };
+        };
+
+        if (m.owner === null) {
+            m.owner = (role === 'inlinePreview') ? 'preview' : role;
+            m.reentry = 1;
+            return Promise.resolve(makeRelease());
+        }
+        if (canReenterWorktableMutex(m, role)) {
+            m.reentry++;
+            return Promise.resolve(makeRelease());
+        }
+
+        previewGuardState.serializedCount++;
+        return new Promise(function (resolve) {
+            m.queue.push({ role: (role === 'inlinePreview') ? 'preview' : role, resolve: resolve });
+        });
+    }
 
     function hookPreviewGuardModules(battleWorktableMod, cardProcMod, deferredPreviewMod, execExchMod) {
         var BattleWorktable = battleWorktableMod && battleWorktableMod.BattleWorktable;
@@ -4087,26 +4477,6 @@
             return true;
         }
 
-        function waitActivePreviewSettled(timeoutMs) {
-            var p = previewGuardState.activePromise;
-            if (!p || previewGuardState.inGetCardPreview <= 0) return Promise.resolve();
-            previewGuardState.serializedCount++;
-            return new Promise(function (resolve) {
-                var done = false;
-                var timer = null;
-                function finish() {
-                    if (done) return;
-                    done = true;
-                    if (timer != null) {
-                        try { clearTimeout(timer); } catch (_) {}
-                    }
-                    resolve();
-                }
-                try { timer = setTimeout(finish, timeoutMs || 1500); } catch (_) {}
-                Promise.resolve(p).then(finish, finish);
-            });
-        }
-
         var ok = true;
 
         // 1. BattleWorktable.prototype.enter (gamecore/contents/battle_worktable.js:4289)
@@ -4114,15 +4484,20 @@
             if (!BattleWorktable.prototype.enter.__smPreviewGuardHooked) {
                 var origEnter = BattleWorktable.prototype.enter;
                 var wrappedEnter = async function () {
-                    if (previewGuardState.inGetCardPreview === 0) {
-                        healLeakedPreview(this, 'BattleWorktable.enter.before');
-                    }
+                    var uctx = this && this.uctx;
+                    var m = getWorktableMutex(uctx);
+                    var release = await acquireWorktableMutex(uctx, 'enter');
+                    var isOuterEnter = !!(m && m.owner === 'enter' && m.reentry === 1);
                     try {
+                        if (isOuterEnter) {
+                            healLeakedPreview(this, 'BattleWorktable.enter.before');
+                        }
                         return await origEnter.apply(this, arguments);
                     } finally {
-                        if (previewGuardState.inGetCardPreview === 0) {
+                        if (isOuterEnter) {
                             healLeakedPreview(this, 'BattleWorktable.enter.after');
                         }
+                        release();
                     }
                 };
                 wrappedEnter.__smPreviewGuardHooked = true;
@@ -4134,33 +4509,61 @@
         }
 
         // 2. CardProc.getCardPreview (gamecore/battle/card_proc.js:566)
+        //    Sliced background previews (opts.slicer) never re-enter 'execute' and expose abortYield()
+        //    so DeferredCardPreview.beginCommand wakes yielded frames in <0.1ms.
+        //    Inline previews without slicer (battle_auto_proc / battle_handler_utils) re-enter 'execute'.
         if (CardProc && typeof CardProc.getCardPreview === 'function') {
             if (!CardProc.getCardPreview.__smPreviewGuardHooked) {
                 var origGetCardPreview = CardProc.getCardPreview;
                 var wrappedGetCardPreview = async function (uctx, opts) {
-                    var waitDeadline = Date.now() + 1500;
-                    while (previewGuardState.inGetCardPreview > 0 && previewGuardState.activePromise && Date.now() < waitDeadline) {
-                        await waitActivePreviewSettled(Math.max(50, waitDeadline - Date.now()));
-                    }
+                    var isSliced = !!(opts && opts.slicer && typeof opts.slicer.yieldFrame === 'function');
+                    var m = getWorktableMutex(uctx);
+                    var release = await acquireWorktableMutex(uctx, isSliced ? 'preview' : 'inlinePreview');
+                    var isOuterPreview = !!(m && m.owner === 'preview' && m.reentry === 1);
                     var wt = resolveWtFromUctx(uctx);
-                    if (previewGuardState.inGetCardPreview === 0) {
-                        healLeakedPreview(wt, 'CardProc.getCardPreview.entry');
+                    var callArgs = arguments;
+                    if (isSliced && m) {
+                        var origYieldFrame = opts.slicer.yieldFrame;
+                        var wrappedSlicer = Object.assign({}, opts.slicer, {
+                            yieldFrame: function () {
+                                var abortResolve = null;
+                                var abortPromise = new Promise(function (r) { abortResolve = r; });
+                                var abortFn = function () {
+                                    if (abortResolve) {
+                                        var fn = abortResolve;
+                                        abortResolve = null;
+                                        previewGuardState.abortedYieldCount++;
+                                        fn(false);
+                                    }
+                                };
+                                m.activeYieldAbort = abortFn;
+                                var origP = Promise.resolve().then(function () {
+                                    return origYieldFrame.call(opts.slicer);
+                                });
+                                return Promise.race([origP, abortPromise]).then(function (val) {
+                                    if (m.activeYieldAbort === abortFn) m.activeYieldAbort = null;
+                                    return val;
+                                }, function (err) {
+                                    if (m.activeYieldAbort === abortFn) m.activeYieldAbort = null;
+                                    throw err;
+                                });
+                            }
+                        });
+                        var nextOpts = Object.assign({}, opts, { slicer: wrappedSlicer });
+                        callArgs = Array.prototype.slice.call(arguments);
+                        callArgs[1] = nextOpts;
                     }
-                    var runResolve = null;
-                    var gatePromise = new Promise(function (r) { runResolve = r; });
-                    previewGuardState.inGetCardPreview++;
-                    previewGuardState.activePromise = gatePromise;
                     try {
-                        return await origGetCardPreview.apply(this, arguments);
-                    } finally {
-                        previewGuardState.inGetCardPreview = Math.max(0, previewGuardState.inGetCardPreview - 1);
-                        if (previewGuardState.activePromise === gatePromise) {
-                            previewGuardState.activePromise = null;
+                        if (isOuterPreview) {
+                            healLeakedPreview(wt, 'CardProc.getCardPreview.entry');
                         }
-                        if (previewGuardState.inGetCardPreview === 0) {
+                        return await origGetCardPreview.apply(this, callArgs);
+                    } finally {
+                        if (m) m.activeYieldAbort = null;
+                        if (isOuterPreview) {
                             healLeakedPreview(wt || resolveWtFromUctx(uctx), 'CardProc.getCardPreview.exit');
                         }
-                        if (runResolve) runResolve();
+                        release();
                     }
                 };
                 wrappedGetCardPreview.__smPreviewGuardHooked = true;
@@ -4171,34 +4574,81 @@
             ok = false;
         }
 
-        // 3. ExecutionExchange.prototype.execute (gamecore/foundation/execution_exchange.js:115)
+        // 3. CardProc.ensureTurnEndPreview (gamecore/battle/card_proc.js:1051)
+        //    CRITICAL: await CardProc.previewSettled() BEFORE acquiring the mutex so we never
+        //    deadlock if DeferredCardPreview.#run is parked at #waitTick() before getCardPreview!
+        if (CardProc && typeof CardProc.ensureTurnEndPreview === 'function') {
+            if (!CardProc.ensureTurnEndPreview.__smPreviewGuardHooked) {
+                var origEnsureTurnEndPreview = CardProc.ensureTurnEndPreview;
+                var wrappedEnsureTurnEndPreview = async function (uctx) {
+                    var m = getWorktableMutex(uctx);
+                    if (m && m.owner === 'execute') {
+                        previewGuardState.skippedTurnEndCount++;
+                        return undefined;
+                    }
+                    var autoSys = state.refs.AutoSystem || G.AutoSystem;
+                    if ((autoSys && autoSys.during_auto) || state.aiBattle) {
+                        previewGuardState.skippedTurnEndCount++;
+                        return undefined;
+                    }
+                    if (typeof CardProc.previewSettled === 'function') {
+                        try { await CardProc.previewSettled(); } catch (_) {}
+                    }
+                    if (m && m.owner === 'execute') {
+                        previewGuardState.skippedTurnEndCount++;
+                        return undefined;
+                    }
+                    var release = await acquireWorktableMutex(uctx, 'turnEndPreview');
+                    var wt = resolveWtFromUctx(uctx);
+                    try {
+                        return await origEnsureTurnEndPreview.apply(this, arguments);
+                    } finally {
+                        healLeakedPreview(wt || resolveWtFromUctx(uctx), 'CardProc.ensureTurnEndPreview.exit');
+                        release();
+                    }
+                };
+                wrappedEnsureTurnEndPreview.__smPreviewGuardHooked = true;
+                CardProc.ensureTurnEndPreview = wrappedEnsureTurnEndPreview;
+            }
+        } else {
+            recordHookMissing('CardProc', 'ensureTurnEndPreview');
+            ok = false;
+        }
+
+        // 4. ExecutionExchange.prototype.execute (gamecore/foundation/execution_exchange.js:115)
+        //    Cancels/aborts any active sliced preview via beginCommand -> abortYield(), then strictly
+        //    acquires the per-uctx FIFO mutex (NEVER falls through lockless while a preview mutates wt.battle!).
         if (ExecutionExchange && ExecutionExchange.prototype && typeof ExecutionExchange.prototype.execute === 'function') {
             if (!ExecutionExchange.prototype.execute.__smPreviewGuardHooked) {
                 var origExecute = ExecutionExchange.prototype.execute;
                 var wrappedExecute = async function (ctxName, params) {
+                    var uctx = this && this.uctx;
+                    var m = getWorktableMutex(uctx);
                     var dcpLocked = false;
                     if (DeferredCardPreview && typeof DeferredCardPreview.beginCommand === 'function') {
                         try {
-                            DeferredCardPreview.beginCommand(this.uctx);
+                            DeferredCardPreview.beginCommand(uctx);
                             dcpLocked = true;
                         } catch (_) {}
                     }
+                    if (m && typeof m.activeYieldAbort === 'function') {
+                        try { m.activeYieldAbort(); } catch (_) {}
+                    }
+                    var release = await acquireWorktableMutex(uctx, 'execute');
+                    var isOuterExec = !!(m && m.owner === 'execute' && m.reentry === 1);
                     try {
-                        var waitDeadline = Date.now() + 1500;
-                        while (previewGuardState.inGetCardPreview > 0 && previewGuardState.activePromise && Date.now() < waitDeadline) {
-                            await waitActivePreviewSettled(Math.max(50, waitDeadline - Date.now()));
-                        }
-                        if (previewGuardState.inGetCardPreview === 0) {
+                        if (isOuterExec) {
                             healLeakedPreview(
-                                resolveWtFromUctx(this.uctx),
+                                resolveWtFromUctx(uctx),
                                 'ExecutionExchange.execute',
                                 { ctxName: ctxName, cmd: params && params.cmd }
                             );
                         }
                         return await origExecute.apply(this, arguments);
                     } finally {
+                        release();
                         if (dcpLocked && DeferredCardPreview && typeof DeferredCardPreview.endCommand === 'function') {
-                            try { DeferredCardPreview.endCommand(this.uctx); } catch (_) {}
+                            try { DeferredCardPreview.endCommand(uctx); } catch (_) {}
                         }
                     }
                 };
@@ -4210,13 +4660,18 @@
             ok = false;
         }
 
-        // 4. Optional DeferredCardPreview.beginCommand (1.0.885+, game/ingame/battle/deferred_card_preview.js:279)
+        // 5. Optional DeferredCardPreview.beginCommand (1.0.885+, game/ingame/battle/deferred_card_preview.js:279)
+        //    Synchronously wakes any yielded preview slice; NEVER calls healLeakedPreview while mutex is held!
         if (DeferredCardPreview && typeof DeferredCardPreview.beginCommand === 'function') {
             if (!DeferredCardPreview.beginCommand.__smPreviewGuardHooked) {
                 var origBeginCommand = DeferredCardPreview.beginCommand;
                 var wrappedBeginCommand = function (uctx) {
                     var res = origBeginCommand.apply(this, arguments);
-                    if (previewGuardState.inGetCardPreview === 0) {
+                    var m = getWorktableMutex(uctx);
+                    if (m && typeof m.activeYieldAbort === 'function') {
+                        try { m.activeYieldAbort(); } catch (_) {}
+                    }
+                    if (!m || m.owner === null) {
                         healLeakedPreview(resolveWtFromUctx(uctx), 'DeferredCardPreview.beginCommand');
                     }
                     return res;
@@ -4236,7 +4691,6 @@
 
     async function installAllMainModuleHooks(ML) {
         if (!ML || typeof ML.loadModule !== 'function') return;
-        installCocosSchedulerHook();
         installCocosActionHooks();
         installCocosLabelT2SHooks();
 
@@ -4278,9 +4732,14 @@
                 'game/ingame/battle/deferred_card_preview.ts', // 33
                 'game_ui/game_card_select_ui.ts',           // 34
                 'game_ui/game_card_select_ui_r_spark.ts',   // 35
-                'game/r_spark_manager.ts',                  // 36
+                'game_ui/popup_base.ts',                    // 36
                 'game/multiplay/multiplay_lobby.ts',        // 37
                 'game/ingame/game_object_provider.ts',      // 38
+                'game_ui/game_card_select_ui_base.ts',      // 39
+                'game/multiplay_define.ts',                 // 40
+                'game/ingame/movie_transition.ts',          // 41
+                'game/event_manager/ingame_notice_event.ts',// 42
+                'framework/event_manager.ts',               // 43
             ];
             var results = await Promise.all(moduleSpecs.map(function (p) {
                 return loadGameModule(ML, p);
@@ -4294,6 +4753,20 @@
                 }
             }
 
+            if (results[38] && results[38].GameObjectProvider) {
+                state.refs.GameObjectProvider = results[38].GameObjectProvider;
+            }
+            if (results[41] && results[41].MovieTransition) {
+                state.refs.MovieTransition = results[41].MovieTransition;
+            }
+            if (results[42]) {
+                state.refs.IngameNoticeEventMod = results[42];
+            }
+            if (results[43]) {
+                state.refs.EventManagerMod = results[43];
+            }
+
+            hookPopupGuardModules(results[36], results[39]);
             hookBoostModule(results[0]);
             hookSchedulerModule(results[1]);
             hookFrameworkModule(results[2]);
@@ -4306,6 +4779,7 @@
             hookBattleStageUIModule(results[9]);
             hookBattleUnitLayoutModule(results[10]);
             hookBattleDeckUIModule(results[11]);
+            hookBattleLogicModule(results[26]);
             hookEntityEnemyModule(results[12]);
             hookEntityManagerModule(results[13]);
             hookUnitedAndAnimationNode(results[14], results[15]);
@@ -4319,11 +4793,7 @@
             hookPreviewGuardModules(results[31], results[32], results[33], results[30]);
             hookGameCardSelectUIModule(results[34]);
             hookGameCardSelectUIRSparkModule(results[35]);
-            hookRSparkManagerModule(results[36]);
-            hookMultiplayLobbyModule(results[37]);
-            if (results[38] && results[38].GameObjectProvider) {
-                state.refs.GameObjectProvider = results[38].GameObjectProvider;
-            }
+            hookMultiplayLobbyModule(results[37], results[40]);
 
             state.mainLoaded = true;
             applyTimeScaleNow();
@@ -4483,17 +4953,19 @@
                 if (state.panelOpen) repositionPanel();
             }
 
+            var liveGuard = isGuardActive();
+            state.guardActive = liveGuard;
             if (uiNodes.pillLabel && isValidObj(uiNodes.pillLabel)) {
                 var spdTxt = (state.speed % 1 === 0) ? (state.speed + 'x') : (state.speed.toFixed(1) + 'x');
                 var tags = [];
                 if (state.mode1) tags.push('M1');
                 if (state.mode2) tags.push('M2');
                 if (state.t2s) tags.push('简');
-                if (state.guardActive) tags.push('1x保');
+                if (liveGuard) tags.push('1x保');
                 var fullTxt = tags.length > 0 ? (spdTxt + '·' + tags.join('+')) : spdTxt;
                 uiNodes.pillLabel.setString(fullTxt);
 
-                if (state.guardActive) {
+                if (liveGuard) {
                     uiNodes.pillLabel.setColor(makeColor(255, 215, 70));
                     setBoxColor(uiNodes.pillBg, 65, 52, 18);
                 } else if (state.mode1) {
@@ -4910,7 +5382,6 @@
     installConsoleDiagHook();
     setupLocalizationTraps();
     setupModuleLoaderTrap();
-    installCocosSchedulerHook();
     installCocosLabelT2SHooks();
     installCocosActionHooks();
     installInputAndTickListeners();
