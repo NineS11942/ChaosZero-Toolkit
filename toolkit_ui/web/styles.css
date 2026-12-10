@@ -62,14 +62,33 @@ html,
 body {
   margin: 0;
   padding: 0;
-  min-height: 100%;
+  height: 100%;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: var(--text-body);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow: hidden;
+}
+
+/* Global dark scrollbar fallback (never flash bright Windows scrollbar) */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #273140;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3A495E;
 }
 
 button,
@@ -113,30 +132,39 @@ input:disabled {
 /* ── App Shell & Sticky Single-Line Top Bar ───────────────────────────── */
 
 .app-shell {
-  min-height: 100vh;
+  height: 100vh;
   display: flex;
   flex-direction: column;
+  border: 1px solid #2A3443;
+  overflow: hidden;
 }
 
 .topbar {
-  position: sticky;
-  top: 0;
+  flex: 0 0 auto;
   z-index: 30;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: space-between;
-  gap: 16px;
-  min-height: 54px;
-  padding: 10px 24px;
-  background-color: rgba(13, 16, 20, 0.94);
-  backdrop-filter: blur(10px);
+  gap: 12px;
+  height: 48px;
+  padding: 0 0 0 20px;
+  background-color: var(--bg-canvas);
   border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+
+.topbar-drag {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  cursor: default;
 }
 
 .topbar-brand {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -148,14 +176,14 @@ input:disabled {
 .brand-titles {
   display: flex;
   align-items: baseline;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 /* Navbar wordmark exempt from 3-size body scale per design spec */
 .brand-wordmark {
-  font-size: 19px;
+  font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.15;
@@ -175,19 +203,73 @@ input:disabled {
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
+  padding-right: 4px;
+}
+
+/* Classic Windows 10/11 3-button window controls (always crisp dark-on-dark) */
+.win-controls {
+  display: flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  border-left: 1px solid var(--border);
+}
+
+.win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  transition: background-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+}
+
+.win-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.win-btn svg.is-hidden {
+  display: none;
+}
+
+.win-btn-close:hover {
+  background-color: #E81123;
+  color: #FFFFFF;
+}
+
+.win-btn-close:active {
+  background-color: #C50F1F;
+  color: #FFFFFF;
+}
+
+.resize-grip {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  z-index: 40;
+  cursor: nwse-resize;
 }
 
 /* ── Main Workspace ───────────────────────────────────────────────────── */
 
 .workspace {
   width: 100%;
-  max-width: 1080px;
+  max-width: 1140px;
   margin: 0 auto;
-  padding: 14px 24px 16px;
+  padding: 16px 24px 18px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  flex: 1 1 auto;
+  gap: 14px;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 /* ── Surface Panels (Flat Hairline Planes, Zero Card-in-Card) ─────────── */
@@ -940,8 +1022,8 @@ input:disabled {
 .console-panel {
   display: flex;
   flex-direction: column;
-  flex: 1 1 136px;
-  min-height: 136px;
+  flex: 1 1 0;
+  min-height: 120px;
 }
 
 .console-head {
@@ -999,9 +1081,8 @@ input:disabled {
 }
 
 .log-well {
-  flex: 1 1 auto;
-  min-height: 92px;
-  max-height: 220px;
+  flex: 1 1 0;
+  min-height: 80px;
   overflow-y: auto;
   padding: 10px 20px;
   background-color: var(--bg-terminal);
@@ -1188,6 +1269,37 @@ input:disabled {
 }
 
 /* ── Responsive Breakpoints (Compact Desktop & 390px Mobile Verification) ── */
+
+@media (max-width: 860px), (max-height: 640px) {
+  html,
+  body {
+    overflow-y: auto;
+    height: auto;
+    min-height: 100%;
+  }
+
+  .app-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .workspace {
+    overflow: visible;
+    flex: 1 1 auto;
+  }
+
+  .console-panel {
+    flex: 1 1 160px;
+    min-height: 160px;
+  }
+
+  .log-well {
+    flex: 1 1 auto;
+    min-height: 110px;
+    max-height: 240px;
+  }
+}
 
 @media (max-width: 860px) {
   .deck-stage {

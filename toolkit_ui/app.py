@@ -30,9 +30,9 @@ APP_VERSION = "3.2.0"
 GITHUB_REPO = "NineS11942/ChaosZero-Toolkit"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-WINDOW_WIDTH = 980
-WINDOW_HEIGHT = 760
-WINDOW_MIN_SIZE = (760, 620)
+WINDOW_WIDTH = 1080
+WINDOW_HEIGHT = 800
+WINDOW_MIN_SIZE = (860, 680)
 CANVAS_BG_HEX = "#0D1014"
 
 
@@ -68,8 +68,8 @@ def get_icon_path() -> Path | None:
     return None
 
 
-def _apply_dark_titlebar(window: Any) -> None:
-    """Apply Windows 10/11 immersive dark mode and match caption color to #0D1014."""
+def _configure_frameless_win32(window: Any) -> None:
+    """Enable taskbar minimize/restore + subtle Win11 rounded corners on frameless WinForms window."""
     try:
         native = getattr(window, "native", None)
         if native is None:
@@ -77,15 +77,18 @@ def _apply_dark_titlebar(window: Any) -> None:
         hwnd = int(native.Handle.ToInt32())
         if hwnd <= 0:
             return
+        user32 = ctypes.windll.user32
+        GWL_STYLE = -16
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        # Win11 rounded corners + dark border (harmless no-op on Win10)
         dwmapi = ctypes.windll.dwmapi
-        use_dark = ctypes.c_int(1)
-        res = dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(use_dark), ctypes.sizeof(use_dark))
-        if res != 0:
-            dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(use_dark), ctypes.sizeof(use_dark))
-        caption_color = ctypes.c_int(0x0014100D)
-        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
-        text_color = ctypes.c_int(0x00F6F1ED)
-        dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text_color), ctypes.sizeof(text_color))
+        corner = ctypes.c_int(2)  # DWMWCP_ROUND
+        dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        border_color = ctypes.c_int(0x0043342A)  # #2A3443
+        dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border_color), ctypes.sizeof(border_color))
     except Exception:
         pass
 
@@ -131,9 +134,97 @@ class ToolkitAPI:
         self._busy_lock = threading.Lock()
         self._is_busy: bool = False
         self._update_check_started: bool = False
+        self._is_maximized: bool = False
+        self._normal_bounds: tuple[int, int, int, int] | None = None
 
     def attach_window(self, window: Any) -> None:
         self._window = window
+
+    def _get_hwnd(self) -> int:
+        win = self._window
+        if win is None:
+            return 0
+        native = getattr(win, "native", None)
+        if native is None:
+            return 0
+        try:
+            return int(native.Handle.ToInt32())
+        except Exception:
+            return 0
+
+    def win_drag(self) -> None:
+        """Start native Win32 caption drag (supports Windows Aero Snap)."""
+        hwnd = self._get_hwnd()
+        if hwnd <= 0:
+            return
+        try:
+            if self._is_maximized:
+                self.win_toggle_maximize()
+            user32 = ctypes.windll.user32
+            user32.ReleaseCapture()
+            user32.PostMessageW(hwnd, 0x00A1, 2, 0)  # WM_NCLBUTTONDOWN, HTCAPTION
+        except Exception:
+            pass
+
+    def win_resize(self, edge: str = "se") -> None:
+        """Start native Win32 border resize for frameless window."""
+        hwnd = self._get_hwnd()
+        if hwnd <= 0 or self._is_maximized:
+            return
+        ht_map = {"e": 11, "s": 15, "se": 17, "w": 10, "sw": 16}
+        ht = ht_map.get(str(edge).lower(), 17)
+        try:
+            user32 = ctypes.windll.user32
+            user32.ReleaseCapture()
+            user32.PostMessageW(hwnd, 0x00A1, ht, 0)
+        except Exception:
+            pass
+
+    def win_minimize(self) -> None:
+        if self._window is not None:
+            try:
+                self._window.minimize()
+            except Exception:
+                hwnd = self._get_hwnd()
+                if hwnd > 0:
+                    ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+
+    def win_toggle_maximize(self) -> dict[str, Any]:
+        """Maximize cleanly to desktop WorkingArea (never covers Windows taskbar) or restore."""
+        win = self._window
+        if win is None:
+            return {"maximized": False}
+        native = getattr(win, "native", None)
+        try:
+            if native is not None:
+                import System.Drawing as Drawing
+                import System.Windows.Forms as WinForms
+
+                def _do_toggle() -> None:
+                    if not self._is_maximized:
+                        b = native.Bounds
+                        self._normal_bounds = (b.X, b.Y, b.Width, b.Height)
+                        wa = WinForms.Screen.FromHandle(native.Handle).WorkingArea
+                        native.Bounds = Drawing.Rectangle(wa.X, wa.Y, wa.Width, wa.Height)
+                        self._is_maximized = True
+                    else:
+                        if self._normal_bounds:
+                            x, y, w, h = self._normal_bounds
+                            native.Bounds = Drawing.Rectangle(x, y, w, h)
+                        self._is_maximized = False
+
+                if native.InvokeRequired:
+                    import System
+                    native.Invoke(System.Action(_do_toggle))
+                else:
+                    _do_toggle()
+        except Exception:
+            self._is_maximized = not self._is_maximized
+        return {"maximized": self._is_maximized}
+
+    def win_close(self) -> None:
+        if self._window is not None:
+            threading.Thread(target=self._window.destroy, daemon=True).start()
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         win = self._window
@@ -555,11 +646,13 @@ def main() -> None:
         height=WINDOW_HEIGHT,
         min_size=WINDOW_MIN_SIZE,
         resizable=True,
+        frameless=True,
+        easy_drag=False,
         background_color=CANVAS_BG_HEX,
         text_select=True,
     )
     api.attach_window(window)
-    window.events.shown += lambda: _apply_dark_titlebar(window)
+    window.events.shown += lambda: _configure_frameless_win32(window)
 
     start_kwargs: dict[str, Any] = {
         "gui": "edgechromium",

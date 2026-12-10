@@ -32,6 +32,13 @@
   const $ = (id) => document.getElementById(id);
 
   const el = {
+    titleDragArea: $("titleDragArea"),
+    btnWinMin: $("btnWinMin"),
+    btnWinMax: $("btnWinMax"),
+    iconWinMax: $("iconWinMax"),
+    iconWinRestore: $("iconWinRestore"),
+    btnWinClose: $("btnWinClose"),
+    resizeGrip: $("resizeGrip"),
     inputGameBin: $("inputGameBin"),
     btnUpdateNotice: $("btnUpdateNotice"),
     updateNoticeLabel: $("updateNoticeLabel"),
@@ -423,6 +430,26 @@
       el.logBox.innerHTML = "";
     });
 
+    /* Classic Windows 3 buttons + native frameless drag/resize */
+    el.titleDragArea.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0 || ev.detail >= 2) return;
+      if (hasBackend() && typeof api().win_drag === "function") {
+        api().win_drag();
+      }
+    });
+    el.titleDragArea.addEventListener("dblclick", onToggleMaximize);
+    el.btnWinMin.addEventListener("click", () => {
+      if (hasBackend() && typeof api().win_minimize === "function") api().win_minimize();
+    });
+    el.btnWinMax.addEventListener("click", onToggleMaximize);
+    el.btnWinClose.addEventListener("click", () => {
+      if (hasBackend() && typeof api().win_close === "function") api().win_close();
+    });
+    el.resizeGrip.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      if (hasBackend() && typeof api().win_resize === "function") api().win_resize("se");
+    });
+
     el.inputGameBin.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
@@ -460,6 +487,14 @@
         activeModalClose();
       }
     });
+  }
+
+  async function onToggleMaximize() {
+    if (!hasBackend() || typeof api().win_toggle_maximize !== "function") return;
+    const res = await api().win_toggle_maximize();
+    const isMax = Boolean(res && res.maximized);
+    el.iconWinMax.classList.toggle("is-hidden", isMax);
+    el.iconWinRestore.classList.toggle("is-hidden", !isMax);
   }
 
   async function onRefreshStatus() {
