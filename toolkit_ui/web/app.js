@@ -865,7 +865,7 @@
 
     state.previewMode = true;
     applyStatus(PREVIEW_STATUS, false);
-    appendLog(nowTs(), "info", "ChaosZero Toolkit v3.2.0 完全免费开源 (github.com/NineS11942/ChaosZero-Toolkit)，付费购得请立即退款。");
+    appendLog(nowTs(), "info", "ChaosZero Toolkit v3.2.1 完全免费开源 (github.com/NineS11942/ChaosZero-Toolkit)，付费购得请立即退款。");
     appendLog(nowTs(), "ok", "已自动识别游戏目录: C:\\Games\\ChaosZeroNightmare\\bin");
     appendLog(nowTs(), "info", "状态刷新完成: EXE=已注入, 繁中分卷=14, 运行进程=0");
   }

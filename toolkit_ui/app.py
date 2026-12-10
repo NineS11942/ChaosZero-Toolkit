@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ChaosZero Toolkit v3.2.0: 卡俄斯：零号梦魇 一体化桌面启动器 (Open-Source Edition)
+ChaosZero Toolkit v3.2.1: 卡俄斯：零号梦魇 一体化桌面启动器 (Open-Source Edition)
 基于 pywebview (Edge WebView2) 构建，业务逻辑复用 toolkit_ui/backend.py。
 """
 
@@ -26,7 +26,7 @@ if sys.stderr is None:
 import backend  # noqa: E402
 
 WINDOW_TITLE = "ChaosZero Toolkit"
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.1"
 GITHUB_REPO = "NineS11942/ChaosZero-Toolkit"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
